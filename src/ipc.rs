@@ -7,6 +7,8 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::state;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     PttDown,
@@ -17,6 +19,8 @@ pub enum Command {
     Unpin,
     /// Show this tmux session in the hub.
     View(String),
+    /// Playback volume while speaking, in percent.
+    Duck(u8),
 }
 
 impl Command {
@@ -29,6 +33,7 @@ impl Command {
             ("pin", Some(pane)) => Self::Pin(pane.to_owned()),
             ("unpin", None) => Self::Unpin,
             ("view", Some(session)) => Self::View(session.to_owned()),
+            ("duck", Some(percent)) => Self::Duck(state::parse_percent(percent)?),
             _ => return None,
         };
         words.next().is_none().then_some(command)
@@ -42,6 +47,7 @@ impl Command {
             Self::Pin(pane) => format!("pin {pane}"),
             Self::Unpin => "unpin".into(),
             Self::View(session) => format!("view {session}"),
+            Self::Duck(percent) => format!("duck {percent}"),
         }
     }
 }
@@ -100,6 +106,7 @@ mod tests {
             Command::Pin("%12".into()),
             Command::Unpin,
             Command::View("main".into()),
+            Command::Duck(40),
         ] {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
         }
@@ -121,6 +128,9 @@ mod tests {
             "pin %1 %2",
             "unpin %1",
             "view",
+            "duck",
+            "duck 101",
+            "duck loud",
         ] {
             assert_eq!(Command::parse(line), None, "{line:?}");
         }

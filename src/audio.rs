@@ -20,6 +20,7 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Property, Value, ValueArray};
 use spa::support::system::IoFlags;
 
+use crate::state;
 use crate::stt::SAMPLE_RATE;
 
 const SINK_NAME: &str = "y3m";
@@ -28,8 +29,8 @@ const CONFIGURED_SINK_KEY: &str = "default.configured.audio.sink";
 const OWN_SINK_VALUE: &str = r#"{"name":"y3m"}"#;
 const JSON_TYPE: &str = "Spa:String:JSON";
 
-/// Linear gain; roughly 27% on the cubic scale `wpctl` displays.
-const DUCKED_VOLUME: f32 = 0.02;
+/// Perceived loudness halves for every 10 dB of attenuation.
+const LOUDNESS_EXPONENT: f32 = 1.661;
 const MAX_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize * 60 * 5;
 const SIGNAL_EXIT_CODE: i32 = 130;
 
@@ -37,7 +38,8 @@ static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Debug)]
 pub enum AudioCommand {
-    Duck(bool),
+    /// Playback loudness while ducked, as a fraction of full; `None` restores full volume.
+    Duck(Option<f32>),
     StartCapture,
     StopCapture,
     Shutdown,
@@ -100,7 +102,7 @@ struct Routing {
     metadata_synced: bool,
     sink_present: bool,
     claimed: bool,
-    ducked: bool,
+    ducked_to: Option<f32>,
 }
 
 impl Routing {
@@ -158,8 +160,8 @@ impl Routing {
         self.claimed = false;
     }
 
-    fn set_ducked(&mut self, ducked: bool) {
-        self.ducked = ducked;
+    fn set_ducked(&mut self, ducked_to: Option<f32>) {
+        self.ducked_to = ducked_to;
         self.apply_volume();
     }
 
@@ -167,8 +169,7 @@ impl Routing {
         let Some(playback) = &self.playback else {
             return;
         };
-        let volume = if self.ducked { DUCKED_VOLUME } else { 1.0 };
-        let bytes = volume_pod(volume);
+        let bytes = volume_pod(self.ducked_to.map_or(1.0, linear_gain));
         if let Some(pod) = Pod::from_bytes(&bytes) {
             playback.set_param(spa::param::ParamType::Props, 0, pod);
         }
@@ -350,7 +351,7 @@ fn run(
         let microphone = microphone.clone();
         let begin_shutdown = begin_shutdown.clone();
         move |command| match command {
-            AudioCommand::Duck(ducked) => routing.borrow_mut().set_ducked(ducked),
+            AudioCommand::Duck(ducked_to) => routing.borrow_mut().set_ducked(ducked_to),
             AudioCommand::StartCapture => {
                 samples.borrow_mut().clear();
                 recording.set(true);
@@ -460,12 +461,14 @@ fn is_own_sink(value: &str) -> bool {
     value.split_whitespace().collect::<String>() == OWN_SINK_VALUE
 }
 
+/// Converts a fraction of perceived loudness to linear gain; 0.5 sounds half as loud (-10 dB).
+/// The cubic scale mixers display is much steeper: its 25% is already close to inaudible.
+fn linear_gain(loudness: f32) -> f32 {
+    loudness.clamp(0.0, 1.0).powf(LOUDNESS_EXPONENT)
+}
+
 fn previous_default_path() -> PathBuf {
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .unwrap_or_else(std::env::temp_dir);
-    state_home.join("y3m").join("previous-default-sink")
+    state::directory().join("previous-default-sink")
 }
 
 fn write_previous_default(value: Option<&str>) -> Result<()> {
@@ -532,6 +535,17 @@ mod tests {
 
     #[test]
     fn volume_pod_is_a_valid_pod() {
-        assert!(Pod::from_bytes(&volume_pod(DUCKED_VOLUME)).is_some());
+        assert!(Pod::from_bytes(&volume_pod(0.5)).is_some());
+    }
+
+    #[test]
+    fn halving_loudness_lowers_gain_by_ten_decibels() {
+        let decibels = |gain: f32| 20.0 * gain.log10();
+
+        assert_eq!(linear_gain(0.0), 0.0);
+        assert!((decibels(linear_gain(0.5)) + 10.0).abs() < 0.1);
+        assert!((decibels(linear_gain(0.25)) + 20.0).abs() < 0.1);
+        assert_eq!(linear_gain(1.0), 1.0);
+        assert_eq!(linear_gain(7.0), 1.0);
     }
 }

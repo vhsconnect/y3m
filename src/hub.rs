@@ -10,6 +10,7 @@ use gpui_libghostty::{TerminalConfiguration, TerminalOptions};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::ipc::Command;
+use crate::state;
 use crate::stt::{SAMPLE_RATE, SttEvent};
 use crate::terminal::Terminal;
 use crate::tmux::{self, Pane, Snapshot};
@@ -18,6 +19,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Keeps recording briefly after release so the end of the last word is not cut off.
 const RELEASE_TAIL: Duration = Duration::from_millis(150);
 const MIN_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize / 4;
+const DUCK_PRESETS: [u8; 5] = [0, 10, 25, 50, 100];
+const DEFAULT_DUCK_PERCENT: u8 = 25;
 
 const BACKGROUND: u32 = 0x1d2021;
 const SURFACE: u32 = 0x282828;
@@ -67,6 +70,8 @@ pub struct Hub {
     viewed_session: Option<String>,
     views: Vec<SessionView>,
     pinned_pane: Option<String>,
+    /// Playback volume while recording, in percent of full.
+    duck_percent: u8,
     phase: Phase,
     /// Pane resolved when push-to-talk was pressed; the transcript goes there.
     target: Option<String>,
@@ -119,6 +124,7 @@ impl Hub {
             viewed_session: None,
             views: Vec::new(),
             pinned_pane: None,
+            duck_percent: state::load_duck_percent().unwrap_or(DEFAULT_DUCK_PERCENT),
             phase: Phase::Idle,
             target: None,
             last_transcript: None,
@@ -167,6 +173,7 @@ impl Hub {
                 cx.notify();
             }
             (Command::View(session), _) => self.view_session(&session, None, window, cx),
+            (Command::Duck(percent), _) => self.set_duck_percent(percent, cx),
             _ => {}
         }
     }
@@ -184,7 +191,7 @@ impl Hub {
         self.target = Some(target);
         self.notice = None;
         self.phase = Phase::Recording;
-        self.audio.send(AudioCommand::Duck(true));
+        self.audio.send(AudioCommand::Duck(Some(self.duck_level())));
         self.audio.send(AudioCommand::StartCapture);
     }
 
@@ -195,10 +202,25 @@ impl Hub {
             cx.background_executor().timer(RELEASE_TAIL).await;
             let _ = this.update(cx, |hub, _| {
                 hub.audio.send(AudioCommand::StopCapture);
-                hub.audio.send(AudioCommand::Duck(false));
+                hub.audio.send(AudioCommand::Duck(None));
             });
         })
         .detach();
+    }
+
+    fn duck_level(&self) -> f32 {
+        f32::from(self.duck_percent) / 100.0
+    }
+
+    fn set_duck_percent(&mut self, percent: u8, cx: &mut Context<Self>) {
+        self.duck_percent = percent;
+        if let Err(error) = state::save_duck_percent(percent) {
+            self.notice = Some(format!("save ducking level: {error}"));
+        }
+        if self.phase == Phase::Recording {
+            self.audio.send(AudioCommand::Duck(Some(self.duck_level())));
+        }
+        cx.notify();
     }
 
     fn resolve_target(&self) -> Option<String> {
@@ -471,6 +493,50 @@ impl Hub {
         list
     }
 
+    fn render_duck_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .child(line(
+                format!("playback while speaking: {}%", self.duck_percent),
+                MUTED,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .children(DUCK_PRESETS.into_iter().map(|percent| {
+                        let selected = percent == self.duck_percent;
+                        div()
+                            .id(("duck", usize::from(percent)))
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                            .text_color(rgb(if selected { ACCENT } else { MUTED }))
+                            .when(selected, |button| button.bg(rgb(SURFACE)))
+                            .hover(|button| button.bg(rgb(SURFACE)))
+                            .on_click(cx.listener(move |hub, _, _, cx| {
+                                hub.set_duck_percent(percent, cx);
+                            }))
+                            .child(match percent {
+                                0 => "mute".to_owned(),
+                                100 => "full".to_owned(),
+                                _ => format!("{percent}%"),
+                            })
+                    })),
+            )
+    }
+
     fn render_footer(&self) -> impl IntoElement {
         let stt = match &self.stt {
             SttStatus::Loading => ("speech: loading model".to_owned(), MUTED),
@@ -533,6 +599,7 @@ impl Render for Hub {
                     .border_color(rgb(BORDER))
                     .child(self.render_status())
                     .child(self.render_sessions(cx))
+                    .child(self.render_duck_control(cx))
                     .child(self.render_footer()),
             )
             .child(match terminal {

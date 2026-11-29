@@ -1,6 +1,7 @@
 mod audio;
 mod hub;
 mod ipc;
+mod state;
 mod stt;
 mod terminal;
 mod tmux;
@@ -20,6 +21,7 @@ usage:
   y3m pin <pane-id>         send dictation to one tmux pane, e.g. %12
   y3m unpin                 follow the focused tmux pane again
   y3m view <session>        show a tmux session in the hub
+  y3m duck <0-100>          playback volume while speaking, in percent
   y3m fetch-model           download the speech model";
 
 fn main() -> ExitCode {
