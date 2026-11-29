@@ -1,0 +1,14 @@
+[package]
+name = "y3m"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2.5"
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false, features = ["wayland"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland"] }
+gpui-libghostty = "0.4.1"
+libc = "0.2"
+pipewire = "0.10"
+whisper-rs = "0.16"

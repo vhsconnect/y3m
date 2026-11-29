@@ -1,0 +1,537 @@
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::fs;
+use std::io::Cursor;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::path::PathBuf;
+use std::ptr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread::{self, JoinHandle};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use pipewire as pw;
+use pw::metadata::Metadata;
+use pw::node::Node;
+use pw::properties::properties;
+use pw::spa;
+use pw::types::ObjectType;
+use spa::pod::serialize::PodSerializer;
+use spa::pod::{Object, Pod, Property, Value, ValueArray};
+use spa::support::system::IoFlags;
+
+use crate::stt::SAMPLE_RATE;
+
+const SINK_NAME: &str = "y3m";
+const PLAYBACK_NAME: &str = "y3m.playback";
+const CONFIGURED_SINK_KEY: &str = "default.configured.audio.sink";
+const OWN_SINK_VALUE: &str = r#"{"name":"y3m"}"#;
+const JSON_TYPE: &str = "Spa:String:JSON";
+
+/// Linear gain; roughly 27% on the cubic scale `wpctl` displays.
+const DUCKED_VOLUME: f32 = 0.02;
+const MAX_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize * 60 * 5;
+const SIGNAL_EXIT_CODE: i32 = 130;
+
+static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[derive(Debug)]
+pub enum AudioCommand {
+    Duck(bool),
+    StartCapture,
+    StopCapture,
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum AudioEvent {
+    /// The virtual sink exists and is the default output.
+    SinkReady,
+    /// Something else changed the default output, so playback no longer passes through the sink.
+    Bypassed,
+    /// Mono f32 samples at [`SAMPLE_RATE`].
+    Captured(Vec<f32>),
+    Failed(String),
+}
+
+pub struct AudioHandle {
+    commands: pw::channel::Sender<AudioCommand>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioHandle {
+    pub fn send(&self, command: AudioCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Hands the default output back and waits for the audio thread to finish.
+    pub fn shutdown(&mut self) {
+        self.send(AudioCommand::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn spawn(events: async_channel::Sender<AudioEvent>) -> Result<AudioHandle> {
+    let (commands, receiver) = pw::channel::channel();
+    let thread = thread::Builder::new()
+        .name("y3m-audio".into())
+        .spawn(move || {
+            if let Err(error) = run(receiver, events.clone()) {
+                let _ = events.send_blocking(AudioEvent::Failed(format!("{error:#}")));
+            }
+        })
+        .context("spawn audio thread")?;
+    Ok(AudioHandle {
+        commands,
+        thread: Some(thread),
+    })
+}
+
+#[derive(Default)]
+struct Routing {
+    metadata: Option<Metadata>,
+    playback: Option<Node>,
+    /// Current raw value of the configured default sink.
+    configured: Option<String>,
+    /// Value to hand back on shutdown.
+    previous: Option<String>,
+    metadata_synced: bool,
+    sink_present: bool,
+    claimed: bool,
+    ducked: bool,
+}
+
+impl Routing {
+    fn try_claim(&mut self, events: &async_channel::Sender<AudioEvent>) {
+        if self.claimed || !self.sink_present || !self.metadata_synced {
+            return;
+        }
+        let Some(metadata) = &self.metadata else {
+            return;
+        };
+        self.previous = if self.configured.as_deref().is_some_and(is_own_sink) {
+            // A hub that died without handing the default back left its own name behind.
+            read_previous_default()
+        } else {
+            let _ = write_previous_default(self.configured.as_deref());
+            self.configured.clone()
+        };
+        metadata.set_property(
+            0,
+            CONFIGURED_SINK_KEY,
+            Some(JSON_TYPE),
+            Some(OWN_SINK_VALUE),
+        );
+        self.claimed = true;
+        let _ = events.send_blocking(AudioEvent::SinkReady);
+    }
+
+    fn on_configured_changed(
+        &mut self,
+        value: Option<&str>,
+        events: &async_channel::Sender<AudioEvent>,
+    ) {
+        self.configured = value.map(str::to_owned);
+        if self.claimed && !value.is_some_and(is_own_sink) {
+            self.previous = self.configured.clone();
+            self.claimed = false;
+            let _ = fs::remove_file(previous_default_path());
+            let _ = events.send_blocking(AudioEvent::Bypassed);
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.claimed {
+            return;
+        }
+        if let Some(metadata) = &self.metadata {
+            metadata.set_property(
+                0,
+                CONFIGURED_SINK_KEY,
+                self.previous.as_ref().map(|_| JSON_TYPE),
+                self.previous.as_deref(),
+            );
+        }
+        let _ = fs::remove_file(previous_default_path());
+        self.claimed = false;
+    }
+
+    fn set_ducked(&mut self, ducked: bool) {
+        self.ducked = ducked;
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let volume = if self.ducked { DUCKED_VOLUME } else { 1.0 };
+        let bytes = volume_pod(volume);
+        if let Some(pod) = Pod::from_bytes(&bytes) {
+            playback.set_param(spa::param::ParamType::Props, 0, pod);
+        }
+    }
+}
+
+fn run(
+    commands: pw::channel::Receiver<AudioCommand>,
+    events: async_channel::Sender<AudioEvent>,
+) -> Result<()> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None).context("create pipewire loop")?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).context("create pipewire context")?;
+    let core = context.connect_rc(None).context("connect to pipewire")?;
+    let registry = core.get_registry_rc().context("get pipewire registry")?;
+
+    let routing = Rc::new(RefCell::new(Routing::default()));
+    let metadata_listener = Rc::new(RefCell::new(None));
+    let metadata_sync = Rc::new(Cell::new(None));
+    let shutdown_sync = Rc::new(Cell::new(None));
+    let exit_code = Rc::new(Cell::new(None::<i32>));
+
+    let _core_listener = core
+        .add_listener_local()
+        .done({
+            let routing = routing.clone();
+            let events = events.clone();
+            let metadata_sync = metadata_sync.clone();
+            let shutdown_sync = shutdown_sync.clone();
+            let mainloop = mainloop.clone();
+            move |_, seq| {
+                if shutdown_sync.get() == Some(seq) {
+                    mainloop.quit();
+                } else if metadata_sync.get() == Some(seq) {
+                    let mut routing = routing.borrow_mut();
+                    routing.metadata_synced = true;
+                    routing.try_claim(&events);
+                }
+            }
+        })
+        .register();
+
+    let _registry_listener = registry
+        .add_listener_local()
+        .global({
+            let routing = routing.clone();
+            let events = events.clone();
+            let registry = registry.clone();
+            let core = core.clone();
+            let metadata_listener = metadata_listener.clone();
+            let metadata_sync = metadata_sync.clone();
+            move |global| {
+                let Some(props) = global.props else {
+                    return;
+                };
+                match global.type_ {
+                    ObjectType::Metadata if props.get("metadata.name") == Some("default") => {
+                        let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
+                            return;
+                        };
+                        let listener = metadata
+                            .add_listener_local()
+                            .property({
+                                let routing = routing.clone();
+                                let events = events.clone();
+                                move |subject, key, _, value| {
+                                    if subject == 0 && key == Some(CONFIGURED_SINK_KEY) {
+                                        routing.borrow_mut().on_configured_changed(value, &events);
+                                    }
+                                    0
+                                }
+                            })
+                            .register();
+                        metadata_listener.replace(Some(listener));
+                        routing.borrow_mut().metadata = Some(metadata);
+                        metadata_sync.set(core.sync(0).ok());
+                    }
+                    ObjectType::Node => match props.get("node.name") {
+                        Some(SINK_NAME) => {
+                            let mut routing = routing.borrow_mut();
+                            routing.sink_present = true;
+                            routing.try_claim(&events);
+                        }
+                        Some(PLAYBACK_NAME) => {
+                            let Ok(node) = registry.bind::<Node, _>(global) else {
+                                return;
+                            };
+                            let mut routing = routing.borrow_mut();
+                            routing.playback = Some(node);
+                            routing.apply_volume();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        })
+        .register();
+
+    load_virtual_sink(&context)?;
+
+    let recording = Rc::new(Cell::new(false));
+    let samples = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let microphone = pw::stream::StreamRc::new(
+        core.clone(),
+        "y3m-microphone",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Communication",
+            *pw::keys::NODE_NAME => "y3m.microphone",
+        },
+    )
+    .context("create microphone stream")?;
+    let _microphone_listener = microphone
+        .add_local_listener_with_user_data((recording.clone(), samples.clone()))
+        .process(|stream, (recording, samples)| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            if !recording.get() {
+                return;
+            }
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let offset = data.chunk().offset() as usize;
+            let size = data.chunk().size() as usize;
+            let Some(bytes) = data
+                .data()
+                .and_then(|bytes| bytes.get(offset..offset + size))
+            else {
+                return;
+            };
+            let mut samples = samples.borrow_mut();
+            let room = MAX_RECORDING_SAMPLES.saturating_sub(samples.len());
+            samples.extend(
+                bytes
+                    .as_chunks::<{ size_of::<f32>() }>()
+                    .0
+                    .iter()
+                    .take(room)
+                    .map(|sample| f32::from_le_bytes(*sample)),
+            );
+        })
+        .register()
+        .context("listen to microphone stream")?;
+    let format = microphone_format()?;
+    let mut params = [Pod::from_bytes(&format).ok_or_else(|| anyhow!("invalid format pod"))?];
+    microphone
+        .connect(
+            spa::utils::Direction::Input,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::INACTIVE,
+            &mut params,
+        )
+        .context("connect microphone stream")?;
+
+    let begin_shutdown = {
+        let routing = routing.clone();
+        let core = core.clone();
+        let shutdown_sync = shutdown_sync.clone();
+        let mainloop = mainloop.clone();
+        move || {
+            routing.borrow_mut().release();
+            match core.sync(0) {
+                Ok(seq) => shutdown_sync.set(Some(seq)),
+                Err(_) => mainloop.quit(),
+            }
+        }
+    };
+
+    let _commands = commands.attach(mainloop.loop_(), {
+        let routing = routing.clone();
+        let events = events.clone();
+        let microphone = microphone.clone();
+        let begin_shutdown = begin_shutdown.clone();
+        move |command| match command {
+            AudioCommand::Duck(ducked) => routing.borrow_mut().set_ducked(ducked),
+            AudioCommand::StartCapture => {
+                samples.borrow_mut().clear();
+                recording.set(true);
+                let _ = microphone.set_active(true);
+            }
+            AudioCommand::StopCapture => {
+                recording.set(false);
+                let _ = microphone.set_active(false);
+                let captured = std::mem::take(&mut *samples.borrow_mut());
+                let _ = events.send_blocking(AudioEvent::Captured(captured));
+            }
+            AudioCommand::Shutdown => begin_shutdown(),
+        }
+    });
+
+    let _signals = mainloop.loop_().add_io(signal_fd()?, IoFlags::IN, {
+        let exit_code = exit_code.clone();
+        move |fd| {
+            let mut pending = 0u64;
+            // SAFETY: reads the eventfd counter into a buffer of exactly its size.
+            unsafe { libc::read(fd.as_raw_fd(), (&raw mut pending).cast(), size_of::<u64>()) };
+            if exit_code.replace(Some(SIGNAL_EXIT_CODE)).is_none() {
+                begin_shutdown();
+            }
+        }
+    });
+
+    mainloop.run();
+
+    if let Some(code) = exit_code.get() {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Loads a loopback whose capture side is a sink and whose playback side WirePlumber links to
+/// the best hardware output. Both streams live in this process, so they vanish with it.
+fn load_virtual_sink(context: &pw::context::Context) -> Result<()> {
+    let name = CString::new("libpipewire-module-loopback")?;
+    let args = CString::new(format!(
+        r#"{{
+            audio.position = [ FL FR ]
+            capture.props = {{
+                node.name = "{SINK_NAME}"
+                node.description = "y3m"
+                media.class = "Audio/Sink"
+            }}
+            playback.props = {{
+                node.name = "{PLAYBACK_NAME}"
+                node.description = "y3m output"
+                node.passive = true
+                state.restore-props = false
+            }}
+        }}"#
+    ))?;
+    // SAFETY: both strings are valid for the call and the context outlives the module, which
+    // pipewire destroys together with the context.
+    let module = unsafe {
+        pw::sys::pw_context_load_module(
+            context.as_raw_ptr(),
+            name.as_ptr(),
+            args.as_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if module.is_null() {
+        bail!("load pipewire loopback module");
+    }
+    Ok(())
+}
+
+fn microphone_format() -> Result<Vec<u8>> {
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.set_format(spa::param::audio::AudioFormat::F32LE);
+    info.set_rate(SAMPLE_RATE);
+    info.set_channels(1);
+    let mut position = [0; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
+    position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    info.set_position(position);
+    serialize(Value::Object(Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    }))
+}
+
+fn volume_pod(volume: f32) -> Vec<u8> {
+    serialize(Value::Object(Object {
+        type_: spa::utils::SpaTypes::ObjectParamProps.as_raw(),
+        id: spa::param::ParamType::Props.as_raw(),
+        properties: vec![Property::new(
+            spa::sys::SPA_PROP_channelVolumes,
+            Value::ValueArray(ValueArray::Float(vec![volume, volume])),
+        )],
+    }))
+    .unwrap_or_default()
+}
+
+fn serialize(value: Value) -> Result<Vec<u8>> {
+    Ok(PodSerializer::serialize(Cursor::new(Vec::new()), &value)
+        .map_err(|error| anyhow!("serialize pod: {error:?}"))?
+        .0
+        .into_inner())
+}
+
+fn is_own_sink(value: &str) -> bool {
+    value.split_whitespace().collect::<String>() == OWN_SINK_VALUE
+}
+
+fn previous_default_path() -> PathBuf {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
+    state_home.join("y3m").join("previous-default-sink")
+}
+
+fn write_previous_default(value: Option<&str>) -> Result<()> {
+    let path = previous_default_path();
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    fs::write(path, value.unwrap_or_default())?;
+    Ok(())
+}
+
+fn read_previous_default() -> Option<String> {
+    let value = fs::read_to_string(previous_default_path()).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Routes SIGINT and SIGTERM into the loop so the default output is handed back before exit.
+fn signal_fd() -> Result<OwnedFd> {
+    extern "C" fn on_signal(_: libc::c_int) {
+        let fd = SIGNAL_FD.load(Ordering::Relaxed);
+        let one = 1u64;
+        // SAFETY: write(2) is async-signal-safe and `one` outlives the call.
+        unsafe { libc::write(fd, (&raw const one).cast(), size_of::<u64>()) };
+    }
+
+    // SAFETY: plain syscall; the result is checked before use.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        bail!("create signal eventfd");
+    }
+    // SAFETY: `fd` is a fresh descriptor owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    SIGNAL_FD.store(fd.as_raw_fd(), Ordering::Relaxed);
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only performs an async-signal-safe write.
+        unsafe {
+            libc::signal(
+                signal,
+                on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
+    }
+    Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_its_own_sink_regardless_of_spacing() {
+        assert!(is_own_sink(r#"{"name":"y3m"}"#));
+        assert!(is_own_sink(r#"{ "name": "y3m" }"#));
+    }
+
+    #[test]
+    fn other_sinks_are_not_its_own() {
+        assert!(!is_own_sink(
+            r#"{"name":"alsa_output.pci-0000_00_1f.3.hdmi-stereo"}"#
+        ));
+        assert!(!is_own_sink(r#"{"name":"y3m.playback"}"#));
+    }
+
+    #[test]
+    fn volume_pod_is_a_valid_pod() {
+        assert!(Pod::from_bytes(&volume_pod(DUCKED_VOLUME)).is_some());
+    }
+}
