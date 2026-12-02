@@ -6,6 +6,7 @@ use gpui::{Context, Subscription, Task};
 use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::channel::{self, Channel};
 use crate::ipc::Command;
+use crate::notify::Notifier;
 use crate::state;
 use crate::stt::{SAMPLE_RATE, SttEvent};
 use crate::tmux;
@@ -14,6 +15,11 @@ use crate::tmux;
 const RELEASE_TAIL: Duration = Duration::from_millis(150);
 const MIN_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 const DEFAULT_DUCK_PERCENT: u8 = 25;
+/// Long enough to outlast any recording; the next notification replaces it.
+const RECORDING_NOTICE: Duration = Duration::from_secs(300);
+const TRANSCRIBING_NOTICE: Duration = Duration::from_secs(30);
+const RESULT_NOTICE: Duration = Duration::from_secs(3);
+const PROBLEM_NOTICE: Duration = Duration::from_secs(4);
 
 pub struct Services {
     pub audio: AudioHandle,
@@ -63,6 +69,7 @@ pub struct Dictation {
     sink: SinkStatus,
     audio: AudioHandle,
     recordings: mpsc::Sender<Vec<f32>>,
+    notifier: Notifier,
     _tasks: Vec<Task<()>>,
     _quit: Subscription,
 }
@@ -89,6 +96,7 @@ impl Dictation {
             sink: SinkStatus::Starting,
             audio: services.audio,
             recordings: services.recordings,
+            notifier: Notifier::spawn(),
             _tasks: tasks,
             _quit: quit,
         }
@@ -181,16 +189,28 @@ impl Dictation {
         cx.notify();
     }
 
+    /// Ends the push-to-talk cycle with a problem the user should see.
+    fn fail(&mut self, problem: impl Into<String>) {
+        let problem = problem.into();
+        self.notifier.show("y3m", &problem, PROBLEM_NOTICE);
+        self.notice = Some(problem);
+        self.phase = Phase::Idle;
+    }
+
     fn start_recording(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         if !matches!(self.stt, SttStatus::Ready) {
-            self.notice = Some("speech model is not ready".into());
-            return;
+            return self.fail("speech model is not ready");
         }
         let Some(target) = self.resolve_destination() else {
-            self.notice = Some("no tmux pane to send to".into());
-            return;
+            return self.fail("no tmux pane to send to");
         };
+        let destination = match &target {
+            Destination::Pane(pane) => format!("tmux pane {pane}"),
+            Destination::FocusedWindow => "focused window".to_owned(),
+        };
+        self.notifier
+            .show("Recording", &format!("→ {destination}"), RECORDING_NOTICE);
         self.target = Some(target);
         self.notice = None;
         self.phase = Phase::Recording;
@@ -200,6 +220,7 @@ impl Dictation {
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Transcribing;
+        self.notifier.show("Transcribing…", "", TRANSCRIBING_NOTICE);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RELEASE_TAIL).await;
@@ -236,11 +257,9 @@ impl Dictation {
                     return;
                 }
                 if samples.len() < MIN_RECORDING_SAMPLES {
-                    self.notice = Some("recording too short".into());
-                    self.phase = Phase::Idle;
+                    self.fail("recording too short");
                 } else if self.recordings.send(samples).is_err() {
-                    self.notice = Some("speech engine stopped".into());
-                    self.phase = Phase::Idle;
+                    self.fail("speech engine stopped");
                 }
             }
         }
@@ -251,25 +270,25 @@ impl Dictation {
         match event {
             SttEvent::Ready => self.stt = SttStatus::Ready,
             SttEvent::Unavailable(reason) => self.stt = SttStatus::Unavailable(reason),
-            SttEvent::Failed(error) => {
-                self.notice = Some(error);
-                self.phase = Phase::Idle;
-            }
-            SttEvent::Transcript(text) => {
-                self.phase = Phase::Idle;
-                match self.target.take() {
-                    Some(destination) if !text.is_empty() => {
-                        self.last_transcript = Some(text.clone());
-                        self.deliver(destination, text, cx);
-                    }
-                    _ => self.notice = Some("heard nothing".into()),
+            SttEvent::Failed(error) => self.fail(error),
+            SttEvent::Transcript(text) => match self.target.take() {
+                Some(destination) if !text.is_empty() => {
+                    self.phase = Phase::Idle;
+                    self.last_transcript = Some(text.clone());
+                    self.deliver(destination, text, cx);
                 }
-            }
+                _ => self.fail("heard nothing"),
+            },
         }
         cx.notify();
     }
 
     fn deliver(&mut self, destination: Destination, text: String, cx: &mut Context<Self>) {
+        let summary = match destination {
+            Destination::Pane(_) => "Sent to pane",
+            Destination::FocusedWindow => "Typed",
+        };
+        let transcript = text.clone();
         cx.spawn(async move |this, cx| {
             let sent = cx
                 .background_executor()
@@ -283,11 +302,13 @@ impl Dictation {
                     }
                 })
                 .await;
-            if let Err(error) = sent {
-                let _ = this.update(cx, |dictation, cx| {
-                    dictation.set_notice(format!("{error:#}"), cx);
-                });
-            }
+            let _ = this.update(cx, |dictation, cx| {
+                match sent {
+                    Ok(()) => dictation.notifier.show(summary, &transcript, RESULT_NOTICE),
+                    Err(error) => dictation.fail(format!("{error:#}")),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

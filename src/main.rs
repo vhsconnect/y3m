@@ -3,6 +3,7 @@ mod channel;
 mod dictation;
 mod hub;
 mod ipc;
+mod notify;
 mod state;
 mod stt;
 mod terminal;
