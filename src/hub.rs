@@ -1,27 +1,19 @@
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FontWeight, Hsla, SharedString, Subscription, Task, TitlebarOptions,
-    Window, WindowOptions, div, prelude::*, px, rgb,
+    App, Context, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Stateful, Subscription,
+    Task, TitlebarOptions, Window, WindowHandle, WindowOptions, div, prelude::*, px, rgb,
 };
 use gpui_libghostty::{TerminalConfiguration, TerminalOptions};
 
-use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
-use crate::channel::{self, Channel};
-use crate::ipc::Command;
-use crate::state;
-use crate::stt::{SAMPLE_RATE, SttEvent};
+use crate::channel::Channel;
+use crate::dictation::{Dictation, Phase, SinkStatus, SttStatus};
 use crate::terminal::Terminal;
 use crate::tmux::{self, Pane, Snapshot};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// Keeps recording briefly after release so the end of the last word is not cut off.
-const RELEASE_TAIL: Duration = Duration::from_millis(150);
-const MIN_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 const DUCK_PRESETS: [u8; 5] = [0, 10, 25, 50, 100];
-const DEFAULT_DUCK_PERCENT: u8 = 25;
 
 const BACKGROUND: u32 = 0x1d2021;
 const SURFACE: u32 = 0x282828;
@@ -33,116 +25,70 @@ const RECORDING: u32 = 0xfb4934;
 const BUSY: u32 = 0x83a598;
 const READY: u32 = 0xb8bb26;
 
-pub struct Services {
-    pub audio: AudioHandle,
-    pub audio_events: async_channel::Receiver<AudioEvent>,
-    pub recordings: mpsc::Sender<Vec<f32>>,
-    pub stt_events: async_channel::Receiver<SttEvent>,
-    pub commands: async_channel::Receiver<Command>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Recording,
-    Transcribing,
-}
-
-enum SttStatus {
-    Loading,
-    Ready,
-    Unavailable(String),
-}
-
-enum SinkStatus {
-    Starting,
-    Active,
-    Bypassed,
-    Failed(String),
-}
-
-enum Destination {
-    Pane(String),
-    FocusedWindow,
-}
-
 struct SessionView {
     session: String,
     terminal: Entity<Terminal>,
 }
 
+/// The window: a view onto [`Dictation`] plus the tmux sessions being watched.
 pub struct Hub {
+    dictation: Entity<Dictation>,
     snapshot: Snapshot,
     viewed_session: Option<String>,
     views: Vec<SessionView>,
-    pinned_pane: Option<String>,
-    /// Playback volume while recording, in percent of full.
-    duck_percent: u8,
-    channel: Channel,
-    phase: Phase,
-    /// Resolved when push-to-talk was pressed; the transcript goes there.
-    target: Option<Destination>,
-    last_transcript: Option<String>,
-    notice: Option<String>,
-    stt: SttStatus,
-    sink: SinkStatus,
-    audio: AudioHandle,
-    recordings: mpsc::Sender<Vec<f32>>,
-    _tasks: Vec<Task<()>>,
-    _quit: Subscription,
+    _poll: Task<()>,
+    _dictation_changed: Subscription,
+}
+
+/// Opens the hub window, or brings it forward when `window` still refers to an open one.
+pub fn show(
+    dictation: &Entity<Dictation>,
+    window: &mut Option<WindowHandle<Hub>>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let already_open = window.is_some_and(|open| {
+        open.update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    });
+    if !already_open {
+        let options = WindowOptions {
+            app_id: Some("y3m".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("y3m".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dictation = dictation.clone();
+        *window = Some(cx.open_window(options, |_, cx| cx.new(|cx| Hub::new(dictation, cx)))?);
+        cx.activate(true);
+    }
+    Ok(())
 }
 
 impl Hub {
-    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let commands = services.commands;
-        let tasks = vec![
-            forward(cx, services.audio_events, Self::on_audio),
-            forward(cx, services.stt_events, Self::on_stt),
-            cx.spawn_in(window, async move |this, cx| {
-                while let Ok(command) = commands.recv().await {
-                    let handled = this.update_in(cx, |hub, window, cx| {
-                        hub.on_command(command, window, cx);
-                    });
-                    if handled.is_err() {
-                        break;
-                    }
+    fn new(dictation: Entity<Dictation>, cx: &mut Context<Self>) -> Self {
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(async { tmux::snapshot() })
+                    .await;
+                let updated = this.update(cx, |hub, cx| hub.on_snapshot(snapshot, cx));
+                if updated.is_err() {
+                    break;
                 }
-            }),
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let snapshot = cx
-                        .background_executor()
-                        .spawn(async { tmux::snapshot() })
-                        .await;
-                    let updated = this.update(cx, |hub, cx| hub.on_snapshot(snapshot, cx));
-                    if updated.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(POLL_INTERVAL).await;
-                }
-            }),
-        ];
-        let quit = cx.on_app_quit(|hub, _| {
-            hub.audio.shutdown();
-            async {}
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
         });
+        let dictation_changed = cx.observe(&dictation, |_, _, cx| cx.notify());
         Self {
+            dictation,
             snapshot: Snapshot::default(),
             viewed_session: None,
             views: Vec::new(),
-            pinned_pane: None,
-            duck_percent: state::load_duck_percent().unwrap_or(DEFAULT_DUCK_PERCENT),
-            channel: state::load_channel().unwrap_or_default(),
-            phase: Phase::Idle,
-            target: None,
-            last_transcript: None,
-            notice: None,
-            stt: SttStatus::Loading,
-            sink: SinkStatus::Starting,
-            audio: services.audio,
-            recordings: services.recordings,
-            _tasks: tasks,
-            _quit: quit,
+            _poll: poll,
+            _dictation_changed: dictation_changed,
         }
     }
 
@@ -151,13 +97,17 @@ impl Hub {
             Ok(snapshot) => self.snapshot = snapshot,
             Err(error) => {
                 self.snapshot = Snapshot::default();
-                self.notice = Some(format!("{error:#}"));
+                self.report(format!("{error:#}"), cx);
             }
         }
-        if let Some(pinned) = &self.pinned_pane
-            && !self.snapshot.panes.iter().any(|pane| &pane.id == pinned)
-        {
-            self.pinned_pane = None;
+        let pinned_pane_is_gone = self
+            .dictation
+            .read(cx)
+            .pinned_pane()
+            .is_some_and(|pinned| !self.snapshot.panes.iter().any(|pane| pane.id == pinned));
+        if pinned_pane_is_gone {
+            self.dictation
+                .update(cx, |dictation, cx| dictation.set_pinned_pane(None, cx));
         }
         self.views.retain(|view| view.terminal.read(cx).is_alive());
         if let Some(viewed) = &self.viewed_session
@@ -168,158 +118,12 @@ impl Hub {
         cx.notify();
     }
 
-    fn on_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        match (command, self.phase) {
-            (Command::PttDown | Command::PttToggle, Phase::Idle) => self.start_recording(cx),
-            (Command::PttUp | Command::PttToggle, Phase::Recording) => self.stop_recording(cx),
-            (Command::Pin(pane), _) => {
-                self.pinned_pane = Some(pane);
-                cx.notify();
-            }
-            (Command::Unpin, _) => {
-                self.pinned_pane = None;
-                cx.notify();
-            }
-            (Command::View(session), _) => self.view_session(&session, None, window, cx),
-            (Command::Duck(percent), _) => self.set_duck_percent(percent, cx),
-            (Command::Channel(channel), _) => self.set_channel(channel, cx),
-            _ => {}
-        }
+    fn report(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.dictation
+            .update(cx, |dictation, cx| dictation.set_notice(notice, cx));
     }
 
-    fn start_recording(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
-        if !matches!(self.stt, SttStatus::Ready) {
-            self.notice = Some("speech model is not ready".into());
-            return;
-        }
-        let Some(target) = self.resolve_destination() else {
-            self.notice = Some("no tmux pane to send to".into());
-            return;
-        };
-        self.target = Some(target);
-        self.notice = None;
-        self.phase = Phase::Recording;
-        self.audio.send(AudioCommand::Duck(Some(self.duck_level())));
-        self.audio.send(AudioCommand::StartCapture);
-    }
-
-    fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        self.phase = Phase::Transcribing;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RELEASE_TAIL).await;
-            let _ = this.update(cx, |hub, _| {
-                hub.audio.send(AudioCommand::StopCapture);
-                hub.audio.send(AudioCommand::Duck(None));
-            });
-        })
-        .detach();
-    }
-
-    fn duck_level(&self) -> f32 {
-        f32::from(self.duck_percent) / 100.0
-    }
-
-    fn set_duck_percent(&mut self, percent: u8, cx: &mut Context<Self>) {
-        self.duck_percent = percent;
-        if let Err(error) = state::save_duck_percent(percent) {
-            self.notice = Some(format!("save ducking level: {error}"));
-        }
-        if self.phase == Phase::Recording {
-            self.audio.send(AudioCommand::Duck(Some(self.duck_level())));
-        }
-        cx.notify();
-    }
-
-    fn set_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
-        self.channel = channel;
-        if let Err(error) = state::save_channel(channel) {
-            self.notice = Some(format!("save channel: {error}"));
-        }
-        cx.notify();
-    }
-
-    fn resolve_destination(&self) -> Option<Destination> {
-        match self.channel {
-            Channel::Window => Some(Destination::FocusedWindow),
-            Channel::Tmux => self
-                .pinned_pane
-                .clone()
-                .or_else(|| tmux::focused_pane().ok().flatten())
-                .or_else(|| self.snapshot.focused_pane.clone())
-                .map(Destination::Pane),
-        }
-    }
-
-    fn on_audio(&mut self, event: AudioEvent, cx: &mut Context<Self>) {
-        match event {
-            AudioEvent::SinkReady => self.sink = SinkStatus::Active,
-            AudioEvent::Bypassed => self.sink = SinkStatus::Bypassed,
-            AudioEvent::Failed(error) => self.sink = SinkStatus::Failed(error),
-            AudioEvent::Captured(samples) => {
-                if self.phase != Phase::Transcribing {
-                    return;
-                }
-                if samples.len() < MIN_RECORDING_SAMPLES {
-                    self.notice = Some("recording too short".into());
-                    self.phase = Phase::Idle;
-                } else if self.recordings.send(samples).is_err() {
-                    self.notice = Some("speech engine stopped".into());
-                    self.phase = Phase::Idle;
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn on_stt(&mut self, event: SttEvent, cx: &mut Context<Self>) {
-        match event {
-            SttEvent::Ready => self.stt = SttStatus::Ready,
-            SttEvent::Unavailable(reason) => self.stt = SttStatus::Unavailable(reason),
-            SttEvent::Failed(error) => {
-                self.notice = Some(error);
-                self.phase = Phase::Idle;
-            }
-            SttEvent::Transcript(text) => {
-                self.phase = Phase::Idle;
-                match self.target.take() {
-                    Some(destination) if !text.is_empty() => {
-                        self.last_transcript = Some(text.clone());
-                        self.deliver(destination, text, cx);
-                    }
-                    _ => self.notice = Some("heard nothing".into()),
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn deliver(&mut self, destination: Destination, text: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let sent = cx
-                .background_executor()
-                .spawn(async move {
-                    match destination {
-                        Destination::Pane(pane) => tmux::send_text(&pane, &text, true),
-                        // The trailing space keeps consecutive utterances apart.
-                        Destination::FocusedWindow => {
-                            channel::type_into_focused_window(&format!("{text} "))
-                        }
-                    }
-                })
-                .await;
-            if let Err(error) = sent {
-                let _ = this.update(cx, |hub, cx| {
-                    hub.notice = Some(format!("{error:#}"));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn view_session(
+    pub fn view_session(
         &mut self,
         session: &str,
         window_index: Option<u32>,
@@ -340,8 +144,7 @@ impl Hub {
                     terminal,
                 }),
                 Err(error) => {
-                    self.notice = Some(error);
-                    cx.notify();
+                    self.report(error, cx);
                     return;
                 }
             }
@@ -362,32 +165,20 @@ impl Hub {
                 .spawn(async move { tmux::select_view_window(&session, index) })
                 .await;
             if let Err(error) = selected {
-                let _ = this.update(cx, |hub, cx| {
-                    hub.notice = Some(format!("{error:#}"));
-                    cx.notify();
-                });
+                let _ = this.update(cx, |hub, cx| hub.report(format!("{error:#}"), cx));
             }
         })
         .detach();
     }
 
-    fn toggle_pin(&mut self, pane: &str, cx: &mut Context<Self>) {
-        self.pinned_pane = (self.pinned_pane.as_deref() != Some(pane)).then(|| pane.to_owned());
-        cx.notify();
-    }
-
-    fn current_target(&self) -> Option<&Pane> {
-        let id = match self.phase {
-            Phase::Idle => self
-                .pinned_pane
-                .as_ref()
-                .or(self.snapshot.focused_pane.as_ref()),
-            Phase::Recording | Phase::Transcribing => match self.target.as_ref()? {
-                Destination::Pane(pane) => Some(pane),
-                Destination::FocusedWindow => None,
-            },
+    fn current_target(&self, dictation: &Dictation) -> Option<&Pane> {
+        let id = match dictation.phase() {
+            Phase::Idle => dictation
+                .pinned_pane()
+                .or(self.snapshot.focused_pane.as_deref()),
+            Phase::Recording | Phase::Transcribing => dictation.target_pane(),
         }?;
-        self.snapshot.panes.iter().find(|pane| &pane.id == id)
+        self.snapshot.panes.iter().find(|pane| pane.id == id)
     }
 
     fn sessions(&self) -> Vec<&str> {
@@ -400,18 +191,18 @@ impl Hub {
         sessions
     }
 
-    fn render_status(&self) -> impl IntoElement {
-        let (label, color) = match self.phase {
+    fn render_status(&self, dictation: &Dictation) -> impl IntoElement {
+        let (label, color) = match dictation.phase() {
             Phase::Idle => ("IDLE", MUTED),
             Phase::Recording => ("RECORDING", RECORDING),
             Phase::Transcribing => ("TRANSCRIBING", BUSY),
         };
-        let target = match self.channel {
+        let target = match dictation.channel() {
             Channel::Window => "→ focused window".to_owned(),
-            Channel::Tmux => self.current_target().map_or_else(
+            Channel::Tmux => self.current_target(dictation).map_or_else(
                 || "no target pane".to_owned(),
                 |pane| {
-                    let pinned = if self.pinned_pane.is_some() {
+                    let pinned = if dictation.pinned_pane().is_some() {
                         " (pinned)"
                     } else {
                         ""
@@ -443,8 +234,8 @@ impl Hub {
             .child(div().text_sm().text_color(rgb(TEXT)).child(target))
     }
 
-    fn render_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let target = self.current_target().map(|pane| pane.id.clone());
+    fn render_sessions(&self, dictation: &Dictation, cx: &Context<Self>) -> impl IntoElement {
+        let target = self.current_target(dictation).map(|pane| pane.id.as_str());
         let mut list = div()
             .id("sessions")
             .flex()
@@ -480,8 +271,8 @@ impl Hub {
                 .iter()
                 .filter(|pane| pane.session == session)
             {
-                let is_target = target.as_deref() == Some(pane.id.as_str());
-                let is_pinned = self.pinned_pane.as_deref() == Some(pane.id.as_str());
+                let is_target = target == Some(pane.id.as_str());
+                let is_pinned = dictation.pinned_pane() == Some(pane.id.as_str());
                 let id = pane.id.clone();
                 let pane_session = pane.session.clone();
                 let window_index = pane.window_index;
@@ -514,7 +305,8 @@ impl Hub {
                                 .hover(|marker| marker.text_color(rgb(ACCENT)))
                                 .on_click(cx.listener(move |hub, _, _, cx| {
                                     cx.stop_propagation();
-                                    hub.toggle_pin(&id, cx);
+                                    hub.dictation
+                                        .update(cx, |dictation, cx| dictation.toggle_pin(&id, cx));
                                 }))
                                 .child(match (is_pinned, is_target) {
                                     (true, _) => "◆",
@@ -529,97 +321,57 @@ impl Hub {
         list
     }
 
-    fn render_channel_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_xs()
-            .child(line("send transcripts to".to_owned(), MUTED))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .children(Channel::ALL.into_iter().map(|channel| {
-                        let selected = channel == self.channel;
-                        div()
-                            .id(channel.as_str())
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
-                            .text_color(rgb(if selected { ACCENT } else { MUTED }))
-                            .when(selected, |button| button.bg(rgb(SURFACE)))
-                            .hover(|button| button.bg(rgb(SURFACE)))
-                            .on_click(cx.listener(move |hub, _, _, cx| {
-                                hub.set_channel(channel, cx);
-                            }))
-                            .child(match channel {
-                                Channel::Tmux => "tmux pane",
-                                Channel::Window => "focused window",
-                            })
-                    })),
+    fn render_channel_control(
+        &self,
+        dictation: &Dictation,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let buttons = Channel::ALL.into_iter().map(|channel| {
+            choice(
+                channel.as_str(),
+                match channel {
+                    Channel::Tmux => "tmux pane",
+                    Channel::Window => "focused window",
+                },
+                channel == dictation.channel(),
             )
+            .on_click(cx.listener(move |hub, _, _, cx| {
+                hub.dictation
+                    .update(cx, |dictation, cx| dictation.set_channel(channel, cx));
+            }))
+        });
+        control("send transcripts to".to_owned(), buttons)
     }
 
-    fn render_duck_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_xs()
-            .child(line(
-                format!("playback while speaking: {}%", self.duck_percent),
-                MUTED,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .children(DUCK_PRESETS.into_iter().map(|percent| {
-                        let selected = percent == self.duck_percent;
-                        div()
-                            .id(("duck", usize::from(percent)))
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
-                            .text_color(rgb(if selected { ACCENT } else { MUTED }))
-                            .when(selected, |button| button.bg(rgb(SURFACE)))
-                            .hover(|button| button.bg(rgb(SURFACE)))
-                            .on_click(cx.listener(move |hub, _, _, cx| {
-                                hub.set_duck_percent(percent, cx);
-                            }))
-                            .child(match percent {
-                                0 => "mute".to_owned(),
-                                100 => "full".to_owned(),
-                                _ => format!("{percent}%"),
-                            })
-                    })),
+    fn render_duck_control(&self, dictation: &Dictation, cx: &Context<Self>) -> impl IntoElement {
+        let buttons = DUCK_PRESETS.into_iter().map(|percent| {
+            choice(
+                ("duck", usize::from(percent)),
+                match percent {
+                    0 => "mute".to_owned(),
+                    100 => "full".to_owned(),
+                    _ => format!("{percent}%"),
+                },
+                percent == dictation.duck_percent(),
             )
+            .on_click(cx.listener(move |hub, _, _, cx| {
+                hub.dictation
+                    .update(cx, |dictation, cx| dictation.set_duck_percent(percent, cx));
+            }))
+        });
+        control(
+            format!("playback while speaking: {}%", dictation.duck_percent()),
+            buttons,
+        )
     }
 
-    fn render_footer(&self) -> impl IntoElement {
-        let stt = match &self.stt {
+    fn render_footer(&self, dictation: &Dictation) -> impl IntoElement {
+        let stt = match dictation.stt() {
             SttStatus::Loading => ("speech: loading model".to_owned(), MUTED),
             SttStatus::Ready => ("speech: ready".to_owned(), READY),
             SttStatus::Unavailable(reason) => (format!("speech: {reason}"), RECORDING),
         };
-        let sink = match &self.sink {
+        let sink = match dictation.sink() {
             SinkStatus::Starting => ("ducking: starting".to_owned(), MUTED),
             SinkStatus::Active => ("ducking: active".to_owned(), READY),
             SinkStatus::Bypassed => (
@@ -636,16 +388,16 @@ impl Hub {
             .border_t_1()
             .border_color(rgb(BORDER))
             .text_xs()
-            .children(self.last_transcript.as_ref().map(|text| {
+            .children(dictation.last_transcript().map(|text| {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT))
                     .child(SharedString::from(format!("“{text}”")))
             }))
             .children(
-                self.notice
-                    .as_ref()
-                    .map(|notice| line(notice.clone(), ACCENT)),
+                dictation
+                    .notice()
+                    .map(|notice| line(notice.to_owned(), ACCENT)),
             )
             .child(line(stt.0, stt.1))
             .child(line(sink.0, sink.1))
@@ -659,6 +411,7 @@ impl Render for Hub {
             .as_ref()
             .and_then(|viewed| self.views.iter().find(|view| &view.session == viewed))
             .map(|view| view.terminal.clone());
+        let dictation = self.dictation.read(cx);
         div()
             .size_full()
             .flex()
@@ -673,11 +426,11 @@ impl Render for Hub {
                     .flex_col()
                     .border_r_1()
                     .border_color(rgb(BORDER))
-                    .child(self.render_status())
-                    .child(self.render_sessions(cx))
-                    .child(self.render_channel_control(cx))
-                    .child(self.render_duck_control(cx))
-                    .child(self.render_footer()),
+                    .child(self.render_status(dictation))
+                    .child(self.render_sessions(dictation, cx))
+                    .child(self.render_channel_control(dictation, cx))
+                    .child(self.render_duck_control(dictation, cx))
+                    .child(self.render_footer(dictation)),
             )
             .child(match terminal {
                 Some(terminal) => div().flex_1().min_w_0().h_full().child(terminal),
@@ -693,18 +446,38 @@ impl Render for Hub {
     }
 }
 
-fn forward<E: 'static>(
-    cx: &mut Context<Hub>,
-    events: async_channel::Receiver<E>,
-    handle: fn(&mut Hub, E, &mut Context<Hub>),
-) -> Task<()> {
-    cx.spawn(async move |this, cx| {
-        while let Ok(event) = events.recv().await {
-            if this.update(cx, |hub, cx| handle(hub, event, cx)).is_err() {
-                break;
-            }
-        }
-    })
+fn control(label: String, buttons: impl IntoIterator<Item = impl IntoElement>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .text_xs()
+        .child(line(label, MUTED))
+        .child(div().flex().gap_1().children(buttons))
+}
+
+fn choice(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .flex()
+        .justify_center()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER }))
+        .text_color(rgb(if selected { ACCENT } else { MUTED }))
+        .when(selected, |button| button.bg(rgb(SURFACE)))
+        .hover(|button| button.bg(rgb(SURFACE)))
+        .child(label.into())
 }
 
 fn line(text: String, color: u32) -> impl IntoElement {
@@ -717,21 +490,4 @@ fn home_directory() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-}
-
-pub fn open(services: Services, cx: &mut App) -> anyhow::Result<()> {
-    let options = WindowOptions {
-        app_id: Some("y3m".into()),
-        titlebar: Some(TitlebarOptions {
-            title: Some("y3m".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    cx.open_window(options, |window, cx| {
-        cx.new(|cx| Hub::new(services, window, cx))
-    })?;
-    cx.on_window_closed(|cx, _| cx.quit()).detach();
-    cx.activate(true);
-    Ok(())
 }

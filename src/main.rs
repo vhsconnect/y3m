@@ -1,5 +1,6 @@
 mod audio;
 mod channel;
+mod dictation;
 mod hub;
 mod ipc;
 mod state;
@@ -11,27 +12,36 @@ use std::fs;
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use gpui::{App, AppContext as _, Entity, QuitMode, WindowHandle};
+
+use crate::dictation::{Dictation, Services};
+use crate::hub::Hub;
 
 const MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin";
 
 const USAGE: &str = "\
 usage:
-  y3m                       run the hub
-  y3m ptt <down|up|toggle>  drive push-to-talk in the running hub
+  y3m                       start the hub and open its window
+  y3m daemon                start the hub in the background, without a window
+  y3m show                  open the window of the running hub
+  y3m quit                  stop the running hub
+  y3m ptt <down|up|toggle>  drive push-to-talk
+  y3m channel <tmux|window> send transcripts to a tmux pane, or type them into the focused window
   y3m pin <pane-id>         send dictation to one tmux pane, e.g. %12
   y3m unpin                 follow the focused tmux pane again
-  y3m view <session>        show a tmux session in the hub
+  y3m view <session>        show a tmux session in the window
   y3m duck <0-100>          playback volume while speaking, in percent
-  y3m channel <tmux|window> send transcripts to a tmux pane, or type them into the focused window
   y3m fetch-model           download the speech model";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let result = match arguments.first().map(String::as_str) {
-        None => run_hub(),
-        Some("fetch-model") if arguments.len() == 1 => fetch_model(),
-        Some(_) => ipc::Command::parse(&arguments.join(" "))
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let result = match arguments.as_slice() {
+        [] => start(true),
+        ["daemon"] => start(false),
+        ["fetch-model"] => fetch_model(),
+        _ => ipc::Command::parse(&arguments.join(" "))
             .ok_or_else(|| anyhow!("{USAGE}"))
             .and_then(ipc::send),
     };
@@ -44,28 +54,73 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_hub() -> Result<()> {
+fn start(show_window: bool) -> Result<()> {
+    if show_window && ipc::send(ipc::Command::Show).is_ok() {
+        return Ok(());
+    }
     let (command_sender, commands) = async_channel::unbounded();
     ipc::listen(command_sender)?;
     let (audio_sender, audio_events) = async_channel::unbounded();
     let audio = audio::spawn(audio_sender)?;
     let (stt_sender, stt_events) = async_channel::unbounded();
     let recordings = stt::spawn(stt::default_model_path(), stt_sender);
-
-    let services = hub::Services {
+    let services = Services {
         audio,
         audio_events,
         recordings,
         stt_events,
-        commands,
     };
-    gpui_platform::application().run(move |cx| {
-        if let Err(error) = hub::open(services, cx) {
-            eprintln!("y3m: {error:#}");
-            cx.quit();
-        }
-    });
+
+    // The hub keeps running with no window open; only `y3m quit` or a signal ends it.
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            let dictation = cx.new(|cx| Dictation::new(services, cx));
+            cx.spawn(async move |cx| {
+                let mut window = None;
+                if show_window {
+                    cx.update(|cx| route(ipc::Command::Show, &dictation, &mut window, cx));
+                }
+                while let Ok(command) = commands.recv().await {
+                    cx.update(|cx| route(command, &dictation, &mut window, cx));
+                }
+            })
+            .detach();
+        });
     Ok(())
+}
+
+fn route(
+    command: ipc::Command,
+    dictation: &Entity<Dictation>,
+    window: &mut Option<WindowHandle<Hub>>,
+    cx: &mut App,
+) {
+    match command {
+        ipc::Command::Quit => cx.quit(),
+        ipc::Command::Show => show_window(dictation, window, cx),
+        ipc::Command::View(session) => {
+            show_window(dictation, window, cx);
+            if let Some(open) = window {
+                let _ = open.update(cx, |hub, window, cx| {
+                    hub.view_session(&session, None, window, cx);
+                });
+            }
+        }
+        command => dictation.update(cx, |dictation, cx| dictation.handle(command, cx)),
+    }
+}
+
+fn show_window(
+    dictation: &Entity<Dictation>,
+    window: &mut Option<WindowHandle<Hub>>,
+    cx: &mut App,
+) {
+    if let Err(error) = hub::show(dictation, window, cx) {
+        dictation.update(cx, |dictation, cx| {
+            dictation.set_notice(format!("open window: {error:#}"), cx);
+        });
+    }
 }
 
 fn fetch_model() -> Result<()> {

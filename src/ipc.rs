@@ -24,6 +24,10 @@ pub enum Command {
     Duck(u8),
     /// Where transcripts are delivered.
     Channel(Channel),
+    /// Open the hub window, or bring it forward.
+    Show,
+    /// Stop the hub.
+    Quit,
 }
 
 impl Command {
@@ -38,6 +42,8 @@ impl Command {
             ("view", Some(session)) => Self::View(session.to_owned()),
             ("duck", Some(percent)) => Self::Duck(state::parse_percent(percent)?),
             ("channel", Some(channel)) => Self::Channel(Channel::parse(channel)?),
+            ("show", None) => Self::Show,
+            ("quit", None) => Self::Quit,
             _ => return None,
         };
         words.next().is_none().then_some(command)
@@ -53,6 +59,8 @@ impl Command {
             Self::View(session) => format!("view {session}"),
             Self::Duck(percent) => format!("duck {percent}"),
             Self::Channel(channel) => format!("channel {}", channel.as_str()),
+            Self::Show => "show".into(),
+            Self::Quit => "quit".into(),
         }
     }
 }
@@ -113,6 +121,8 @@ mod tests {
             Command::View("main".into()),
             Command::Duck(40),
             Command::Channel(Channel::Window),
+            Command::Show,
+            Command::Quit,
         ] {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
         }
@@ -139,6 +149,8 @@ mod tests {
             "duck loud",
             "channel",
             "channel smoke",
+            "show now",
+            "quit now",
         ] {
             assert_eq!(Command::parse(line), None, "{line:?}");
         }
