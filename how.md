@@ -1,19 +1,21 @@
 # How y3m works
 
 y3m is a hub for directing interactive terminal sessions by voice. You hold a
-key, speak, and the transcript is typed into a tmux pane and submitted. While
-you speak, everything else playing on the machine is turned down. The hub
-window shows the sessions you are working with.
+key, speak, and the transcript is delivered over a *channel*: into a tmux pane
+and submitted, or typed into whichever window has focus. While you speak,
+everything else playing on the machine is turned down. The hub runs in the
+background; its window, which shows the tmux sessions you are working with, is
+optional.
 
-It targets Linux with PipeWire, WirePlumber, tmux and a wlroots compositor
-such as sway.
+It targets Linux with PipeWire, WirePlumber and a wlroots compositor such as
+sway. tmux is only needed for the tmux channel and the session view.
 
 ## The path of one utterance
 
 ```
  sway keybinding                    hub (GPUI, main thread)
  ───────────────                    ───────────────────────
- y3m ptt down ──unix socket──▶ resolve target pane, start recording
+ y3m ptt down ──unix socket──▶ resolve destination, start recording
                                     │                │
                                     ▼                ▼
                              audio thread       duck playback
@@ -24,31 +26,45 @@ such as sway.
                                stt thread (whisper.cpp)
                                     │
                                     ▼ transcript
-                               tmux send-keys ──▶ pane, then Enter
+                               channel ──▶ tmux pane + Enter, or focused window
 ```
 
-The target pane is fixed at the moment the key goes down, so changing focus
-while you speak does not redirect the text.
+Each step also raises a desktop notification (Recording, Transcribing, then
+the transcript or the problem), so the cycle is visible with no window open.
 
 ## Pieces
 
-One crate, one process, four threads.
+One crate, one process, five threads.
 
 | Module | Thread | Responsibility |
 |---|---|---|
-| `main.rs` | main | CLI dispatch; starts the services and the GPUI app |
-| `hub.rs` | main | Window, sidebar, and the push-to-talk state machine (idle → recording → transcribing) |
+| `main.rs` | main | CLI dispatch; starts the services and the GPUI app; routes commands |
+| `dictation.rs` | main | The push-to-talk state machine (idle → recording → transcribing) and its settings |
+| `hub.rs` | main | The optional window: sidebar, controls, session view |
 | `terminal.rs` | main | Binds the embedded Ghostty terminal to this GPUI version |
 | `audio.rs` | `y3m-audio` | PipeWire loop: virtual sink, ducking, microphone capture |
 | `stt.rs` | `y3m-stt` | Loads the Whisper model once, transcribes recordings from a queue |
 | `ipc.rs` | `y3m-ipc` | Unix socket that accepts commands from other processes |
+| `notify.rs` | `y3m-notify` | Desktop notifications through `notify-send`, in order |
+| `channel.rs` | (called from background tasks) | The channel setting; types into the focused window |
 | `tmux.rs` | (called from background tasks) | Lists panes, finds the focused pane, sends text |
 | `state.rs` | — | Small files under `$XDG_STATE_HOME/y3m` |
 
-The worker threads never touch UI state. Each reports through a channel, and
-the hub turns those events into state changes on the main thread. Commands to
-the audio thread go the other way through a PipeWire channel attached to its
-loop.
+The worker threads never touch application state. Each reports through a
+queue, and `Dictation` turns those events into state changes on the main
+thread. Commands to the audio thread go the other way through a PipeWire
+channel attached to its loop.
+
+### Running without a window
+
+`Dictation` is a GPUI entity that exists for the whole life of the process.
+The window is a second entity, `Hub`, that only observes it. `y3m daemon`
+starts the process with no window, `y3m show` opens one, and closing it leaves
+the hub running; only `y3m quit` or a signal stops it. Running `y3m` when a hub
+is already up just shows its window.
+
+The tmux pane list is polled by the window, so a hub with no window does not
+talk to tmux unless the tmux channel needs a target.
 
 ### Ducking: the virtual sink
 
@@ -80,7 +96,27 @@ stays connected but inactive and is activated only while the key is held, so
 the microphone is not live the rest of the time. The cost is roughly 125 ms of
 wake-up latency on the first press after idle.
 
-### Dictation target and session view
+### Channels
+
+A channel is a place a transcript can be delivered. The setting is saved, and
+is changed from the sidebar or with `y3m channel`.
+
+| Channel | Destination | Submitted | Fixed at |
+|---|---|---|---|
+| `tmux` | the pinned pane, else the active pane of the most recently used tmux client | yes, with Enter | key down |
+| `window` | whichever window has keyboard focus | no | delivery |
+
+The `window` channel types through a Wayland virtual keyboard by running
+`wtype`. It works with any application and any terminal, including one that is
+ssh'd into another machine, because the text arrives as ordinary keystrokes.
+The cost is that it cannot aim at a background window: if focus moves between
+releasing the key and the transcript arriving, the text follows the focus. A
+trailing space is added so consecutive utterances do not run together.
+
+For the `tmux` channel the pane is resolved when the key goes down, so
+changing focus while you speak does not redirect the text.
+
+### tmux target and session view
 
 `tmux list-clients` gives the active pane of the most recently used client;
 that is the default target. A pane can be pinned instead, from the sidebar or
@@ -105,11 +141,16 @@ Other processes drive the hub by writing one line to
 `$XDG_RUNTIME_DIR/y3m.sock`; the `y3m` binary does this when given arguments.
 
 ```
-y3m ptt <down|up|toggle>   y3m pin <pane-id>   y3m unpin
-y3m view <session>         y3m duck <0-100>    y3m fetch-model
+y3m                        start the hub and open its window
+y3m daemon                 start the hub with no window
+y3m show | quit            open the window of, or stop, the running hub
+y3m ptt <down|up|toggle>   y3m channel <tmux|window>
+y3m pin <pane-id>          y3m unpin
+y3m view <session>         y3m duck <0-100>
 ```
 
-The socket doubles as the single-instance check.
+`y3m fetch-model` downloads the speech model and does not use the socket. The
+socket doubles as the single-instance check.
 
 ## Optimizations
 
