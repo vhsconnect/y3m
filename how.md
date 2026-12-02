@@ -48,7 +48,7 @@ One crate, one process, five threads.
 | `notify.rs` | `y3m-notify` | Desktop notifications through `notify-send`, in order |
 | `channel.rs` | (called from background tasks) | The channel setting; types into the focused window |
 | `tmux.rs` | (called from background tasks) | Lists panes, finds the focused pane, sends text |
-| `state.rs` | — | Small files under `$XDG_STATE_HOME/y3m` |
+| `config.rs` | — | Reads the config file at startup |
 
 The worker threads never touch application state. Each reports through a
 queue, and `Dictation` turns those events into state changes on the main
@@ -98,8 +98,9 @@ wake-up latency on the first press after idle.
 
 ### Channels
 
-A channel is a place a transcript can be delivered. The setting is saved, and
-is changed from the sidebar or with `y3m channel`.
+A channel is a place a transcript can be delivered. The config file sets the
+channel the hub starts on; the sidebar and `y3m channel` change it for the
+running hub.
 
 | Channel | Destination | Submitted | Fixed at |
 |---|---|---|---|
@@ -149,8 +150,34 @@ y3m pin <pane-id>          y3m unpin
 y3m view <session>         y3m duck <0-100>
 ```
 
-`y3m fetch-model` downloads the speech model and does not use the socket. The
-socket doubles as the single-instance check.
+`y3m fetch-model` and `y3m config` do not use the socket. The socket doubles as
+the single-instance check.
+
+### Configuration
+
+Settings are read once at startup from `$XDG_CONFIG_HOME/y3m/config.toml`,
+normally `~/.config/y3m/config.toml`. Every key is optional; the values below
+are the defaults.
+
+```toml
+# Where transcripts go: "tmux" or "window".
+channel = "tmux"
+
+# Playback loudness while speaking: 0 mutes, 100 leaves playback alone.
+duck_percent = 25
+
+# Show push-to-talk progress as desktop notifications.
+notifications = true
+
+# Whisper model file. Defaults to ggml-small.en.bin in the data directory.
+# model = "~/models/ggml-base.en.bin"
+```
+
+The file gives the starting values. Changing the channel or the ducking level
+from the sidebar or the command line lasts until the hub stops; it is not
+written back. A misspelled key or an out-of-range value is an error: the hub
+still starts, on the defaults, and reports the problem in the window and as a
+notification. `y3m config` prints the path and the settings the file yields.
 
 ## Optimizations
 

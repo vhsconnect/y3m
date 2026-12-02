@@ -20,7 +20,6 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Property, Value, ValueArray};
 use spa::support::system::IoFlags;
 
-use crate::state;
 use crate::stt::SAMPLE_RATE;
 
 const SINK_NAME: &str = "y3m";
@@ -468,7 +467,11 @@ fn linear_gain(loudness: f32) -> f32 {
 }
 
 fn previous_default_path() -> PathBuf {
-    state::directory().join("previous-default-sink")
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
+    state_home.join("y3m").join("previous-default-sink")
 }
 
 fn write_previous_default(value: Option<&str>) -> Result<()> {

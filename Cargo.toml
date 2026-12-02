@@ -11,4 +11,6 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 gpui-libghostty = "0.4.1"
 libc = "0.2"
 pipewire = "0.10"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 whisper-rs = "0.16"

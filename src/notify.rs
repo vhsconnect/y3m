@@ -14,11 +14,14 @@ struct Notification {
 
 /// Shows desktop notifications through `notify-send`, one at a time and in order.
 pub struct Notifier {
-    queue: mpsc::Sender<Notification>,
+    queue: Option<mpsc::Sender<Notification>>,
 }
 
 impl Notifier {
-    pub fn spawn() -> Self {
+    pub fn spawn(enabled: bool) -> Self {
+        if !enabled {
+            return Self { queue: None };
+        }
         let (queue, notifications) = mpsc::channel::<Notification>();
         // Without the thread, sends fail silently and the hub simply runs without notifications.
         let _ = thread::Builder::new()
@@ -35,15 +38,17 @@ impl Notifier {
                         .status();
                 }
             });
-        Self { queue }
+        Self { queue: Some(queue) }
     }
 
     pub fn show(&self, summary: &str, body: &str, timeout: Duration) {
-        let _ = self.queue.send(Notification {
-            summary: summary.to_owned(),
-            body: body.to_owned(),
-            timeout,
-        });
+        if let Some(queue) = &self.queue {
+            let _ = queue.send(Notification {
+                summary: summary.to_owned(),
+                body: body.to_owned(),
+                timeout,
+            });
+        }
     }
 }
 

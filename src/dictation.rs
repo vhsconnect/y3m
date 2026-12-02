@@ -5,16 +5,15 @@ use gpui::{Context, Subscription, Task};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::channel::{self, Channel};
+use crate::config::Config;
 use crate::ipc::Command;
 use crate::notify::Notifier;
-use crate::state;
 use crate::stt::{SAMPLE_RATE, SttEvent};
 use crate::tmux;
 
 /// Keeps recording briefly after release so the end of the last word is not cut off.
 const RELEASE_TAIL: Duration = Duration::from_millis(150);
 const MIN_RECORDING_SAMPLES: usize = SAMPLE_RATE as usize / 4;
-const DEFAULT_DUCK_PERCENT: u8 = 25;
 /// Long enough to outlast any recording; the next notification replaces it.
 const RECORDING_NOTICE: Duration = Duration::from_secs(300);
 const TRANSCRIBING_NOTICE: Duration = Duration::from_secs(30);
@@ -75,7 +74,7 @@ pub struct Dictation {
 }
 
 impl Dictation {
-    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, config: &Config, cx: &mut Context<Self>) -> Self {
         let tasks = vec![
             forward(cx, services.audio_events, Self::on_audio),
             forward(cx, services.stt_events, Self::on_stt),
@@ -86,8 +85,8 @@ impl Dictation {
         });
         Self {
             pinned_pane: None,
-            duck_percent: state::load_duck_percent().unwrap_or(DEFAULT_DUCK_PERCENT),
-            channel: state::load_channel().unwrap_or_default(),
+            duck_percent: config.duck_percent,
+            channel: config.channel,
             phase: Phase::Idle,
             target: None,
             last_transcript: None,
@@ -96,7 +95,7 @@ impl Dictation {
             sink: SinkStatus::Starting,
             audio: services.audio,
             recordings: services.recordings,
-            notifier: Notifier::spawn(),
+            notifier: Notifier::spawn(config.notifications),
             _tasks: tasks,
             _quit: quit,
         }
@@ -167,9 +166,6 @@ impl Dictation {
 
     pub fn set_duck_percent(&mut self, percent: u8, cx: &mut Context<Self>) {
         self.duck_percent = percent;
-        if let Err(error) = state::save_duck_percent(percent) {
-            self.notice = Some(format!("save ducking level: {error}"));
-        }
         if self.phase == Phase::Recording {
             self.audio.send(AudioCommand::Duck(Some(self.duck_level())));
         }
@@ -178,14 +174,17 @@ impl Dictation {
 
     pub fn set_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
         self.channel = channel;
-        if let Err(error) = state::save_channel(channel) {
-            self.notice = Some(format!("save channel: {error}"));
-        }
         cx.notify();
     }
 
     pub fn set_notice(&mut self, notice: String, cx: &mut Context<Self>) {
         self.notice = Some(notice);
+        cx.notify();
+    }
+
+    /// Shows a problem in the window and as a notification.
+    pub fn report_problem(&mut self, problem: String, cx: &mut Context<Self>) {
+        self.fail(problem);
         cx.notify();
     }
 

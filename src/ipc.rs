@@ -8,7 +8,6 @@ use std::thread;
 use anyhow::{Context as _, Result, bail};
 
 use crate::channel::Channel;
-use crate::state;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -40,7 +39,7 @@ impl Command {
             ("pin", Some(pane)) => Self::Pin(pane.to_owned()),
             ("unpin", None) => Self::Unpin,
             ("view", Some(session)) => Self::View(session.to_owned()),
-            ("duck", Some(percent)) => Self::Duck(state::parse_percent(percent)?),
+            ("duck", Some(percent)) => Self::Duck(parse_percent(percent)?),
             ("channel", Some(channel)) => Self::Channel(Channel::parse(channel)?),
             ("show", None) => Self::Show,
             ("quit", None) => Self::Quit,
@@ -63,6 +62,10 @@ impl Command {
             Self::Quit => "quit".into(),
         }
     }
+}
+
+fn parse_percent(value: &str) -> Option<u8> {
+    value.parse().ok().filter(|percent| *percent <= 100)
 }
 
 pub fn socket_path() -> PathBuf {
@@ -147,6 +150,8 @@ mod tests {
             "duck",
             "duck 101",
             "duck loud",
+            "duck -1",
+            "duck 2.5",
             "channel",
             "channel smoke",
             "show now",

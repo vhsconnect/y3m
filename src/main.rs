@@ -1,10 +1,10 @@
 mod audio;
 mod channel;
+mod config;
 mod dictation;
 mod hub;
 mod ipc;
 mod notify;
-mod state;
 mod stt;
 mod terminal;
 mod tmux;
@@ -15,6 +15,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui::{App, AppContext as _, Entity, QuitMode, WindowHandle};
 
+use crate::config::Config;
 use crate::dictation::{Dictation, Services};
 use crate::hub::Hub;
 
@@ -33,6 +34,7 @@ usage:
   y3m unpin                 follow the focused tmux pane again
   y3m view <session>        show a tmux session in the window
   y3m duck <0-100>          playback volume while speaking, in percent
+  y3m config                print the config file path and the settings it gives
   y3m fetch-model           download the speech model";
 
 fn main() -> ExitCode {
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
         [] => start(true),
         ["daemon"] => start(false),
         ["fetch-model"] => fetch_model(),
+        ["config"] => print_config(),
         _ => ipc::Command::parse(&arguments.join(" "))
             .ok_or_else(|| anyhow!("{USAGE}"))
             .and_then(ipc::send),
@@ -59,12 +62,21 @@ fn start(show_window: bool) -> Result<()> {
     if show_window && ipc::send(ipc::Command::Show).is_ok() {
         return Ok(());
     }
+    // A broken config must not leave push-to-talk dead, so the hub starts on the defaults and
+    // says so.
+    let (config, config_problem) = match Config::load() {
+        Ok(config) => (config, None),
+        Err(error) => (
+            Config::default(),
+            Some(format!("{error:#}; using the defaults")),
+        ),
+    };
     let (command_sender, commands) = async_channel::unbounded();
     ipc::listen(command_sender)?;
     let (audio_sender, audio_events) = async_channel::unbounded();
     let audio = audio::spawn(audio_sender)?;
     let (stt_sender, stt_events) = async_channel::unbounded();
-    let recordings = stt::spawn(stt::default_model_path(), stt_sender);
+    let recordings = stt::spawn(config.model_path(), stt_sender);
     let services = Services {
         audio,
         audio_events,
@@ -76,7 +88,10 @@ fn start(show_window: bool) -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            let dictation = cx.new(|cx| Dictation::new(services, cx));
+            let dictation = cx.new(|cx| Dictation::new(services, &config, cx));
+            if let Some(problem) = config_problem {
+                dictation.update(cx, |dictation, cx| dictation.report_problem(problem, cx));
+            }
             cx.spawn(async move |cx| {
                 let mut window = None;
                 if show_window {
@@ -124,8 +139,20 @@ fn show_window(
     }
 }
 
+fn print_config() -> Result<()> {
+    let path = Config::path();
+    let status = if path.exists() {
+        ""
+    } else {
+        " (not found, using the defaults)"
+    };
+    println!("# {}{status}", path.display());
+    println!("{}", Config::load()?);
+    Ok(())
+}
+
 fn fetch_model() -> Result<()> {
-    let model = stt::default_model_path();
+    let model = Config::load().unwrap_or_default().model_path();
     if model.exists() {
         println!("model already present at {}", model.display());
         return Ok(());
