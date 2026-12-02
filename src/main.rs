@@ -1,4 +1,5 @@
 mod audio;
+mod channel;
 mod hub;
 mod ipc;
 mod state;
@@ -22,6 +23,7 @@ usage:
   y3m unpin                 follow the focused tmux pane again
   y3m view <session>        show a tmux session in the hub
   y3m duck <0-100>          playback volume while speaking, in percent
+  y3m channel <tmux|window> send transcripts to a tmux pane, or type them into the focused window
   y3m fetch-model           download the speech model";
 
 fn main() -> ExitCode {

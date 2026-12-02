@@ -9,6 +9,7 @@ use gpui::{
 use gpui_libghostty::{TerminalConfiguration, TerminalOptions};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
+use crate::channel::{self, Channel};
 use crate::ipc::Command;
 use crate::state;
 use crate::stt::{SAMPLE_RATE, SttEvent};
@@ -60,6 +61,11 @@ enum SinkStatus {
     Failed(String),
 }
 
+enum Destination {
+    Pane(String),
+    FocusedWindow,
+}
+
 struct SessionView {
     session: String,
     terminal: Entity<Terminal>,
@@ -72,9 +78,10 @@ pub struct Hub {
     pinned_pane: Option<String>,
     /// Playback volume while recording, in percent of full.
     duck_percent: u8,
+    channel: Channel,
     phase: Phase,
-    /// Pane resolved when push-to-talk was pressed; the transcript goes there.
-    target: Option<String>,
+    /// Resolved when push-to-talk was pressed; the transcript goes there.
+    target: Option<Destination>,
     last_transcript: Option<String>,
     notice: Option<String>,
     stt: SttStatus,
@@ -125,6 +132,7 @@ impl Hub {
             views: Vec::new(),
             pinned_pane: None,
             duck_percent: state::load_duck_percent().unwrap_or(DEFAULT_DUCK_PERCENT),
+            channel: state::load_channel().unwrap_or_default(),
             phase: Phase::Idle,
             target: None,
             last_transcript: None,
@@ -174,6 +182,7 @@ impl Hub {
             }
             (Command::View(session), _) => self.view_session(&session, None, window, cx),
             (Command::Duck(percent), _) => self.set_duck_percent(percent, cx),
+            (Command::Channel(channel), _) => self.set_channel(channel, cx),
             _ => {}
         }
     }
@@ -184,7 +193,7 @@ impl Hub {
             self.notice = Some("speech model is not ready".into());
             return;
         }
-        let Some(target) = self.resolve_target() else {
+        let Some(target) = self.resolve_destination() else {
             self.notice = Some("no tmux pane to send to".into());
             return;
         };
@@ -223,11 +232,24 @@ impl Hub {
         cx.notify();
     }
 
-    fn resolve_target(&self) -> Option<String> {
-        self.pinned_pane
-            .clone()
-            .or_else(|| tmux::focused_pane().ok().flatten())
-            .or_else(|| self.snapshot.focused_pane.clone())
+    fn set_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
+        self.channel = channel;
+        if let Err(error) = state::save_channel(channel) {
+            self.notice = Some(format!("save channel: {error}"));
+        }
+        cx.notify();
+    }
+
+    fn resolve_destination(&self) -> Option<Destination> {
+        match self.channel {
+            Channel::Window => Some(Destination::FocusedWindow),
+            Channel::Tmux => self
+                .pinned_pane
+                .clone()
+                .or_else(|| tmux::focused_pane().ok().flatten())
+                .or_else(|| self.snapshot.focused_pane.clone())
+                .map(Destination::Pane),
+        }
     }
 
     fn on_audio(&mut self, event: AudioEvent, cx: &mut Context<Self>) {
@@ -262,9 +284,9 @@ impl Hub {
             SttEvent::Transcript(text) => {
                 self.phase = Phase::Idle;
                 match self.target.take() {
-                    Some(target) if !text.is_empty() => {
+                    Some(destination) if !text.is_empty() => {
                         self.last_transcript = Some(text.clone());
-                        self.send_to_pane(target, text, cx);
+                        self.deliver(destination, text, cx);
                     }
                     _ => self.notice = Some("heard nothing".into()),
                 }
@@ -273,11 +295,19 @@ impl Hub {
         cx.notify();
     }
 
-    fn send_to_pane(&mut self, pane: String, text: String, cx: &mut Context<Self>) {
+    fn deliver(&mut self, destination: Destination, text: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let sent = cx
                 .background_executor()
-                .spawn(async move { tmux::send_text(&pane, &text, true) })
+                .spawn(async move {
+                    match destination {
+                        Destination::Pane(pane) => tmux::send_text(&pane, &text, true),
+                        // The trailing space keeps consecutive utterances apart.
+                        Destination::FocusedWindow => {
+                            channel::type_into_focused_window(&format!("{text} "))
+                        }
+                    }
+                })
                 .await;
             if let Err(error) = sent {
                 let _ = this.update(cx, |hub, cx| {
@@ -352,7 +382,10 @@ impl Hub {
                 .pinned_pane
                 .as_ref()
                 .or(self.snapshot.focused_pane.as_ref()),
-            Phase::Recording | Phase::Transcribing => self.target.as_ref(),
+            Phase::Recording | Phase::Transcribing => match self.target.as_ref()? {
+                Destination::Pane(pane) => Some(pane),
+                Destination::FocusedWindow => None,
+            },
         }?;
         self.snapshot.panes.iter().find(|pane| &pane.id == id)
     }
@@ -373,17 +406,20 @@ impl Hub {
             Phase::Recording => ("RECORDING", RECORDING),
             Phase::Transcribing => ("TRANSCRIBING", BUSY),
         };
-        let target = self.current_target().map_or_else(
-            || "no target pane".to_owned(),
-            |pane| {
-                let pinned = if self.pinned_pane.is_some() {
-                    " (pinned)"
-                } else {
-                    ""
-                };
-                format!("→ {}:{}{pinned}", pane.session, pane.label())
-            },
-        );
+        let target = match self.channel {
+            Channel::Window => "→ focused window".to_owned(),
+            Channel::Tmux => self.current_target().map_or_else(
+                || "no target pane".to_owned(),
+                |pane| {
+                    let pinned = if self.pinned_pane.is_some() {
+                        " (pinned)"
+                    } else {
+                        ""
+                    };
+                    format!("→ {}:{}{pinned}", pane.session, pane.label())
+                },
+            ),
+        };
         div()
             .flex()
             .flex_col()
@@ -493,6 +529,46 @@ impl Hub {
         list
     }
 
+    fn render_channel_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .child(line("send transcripts to".to_owned(), MUTED))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .children(Channel::ALL.into_iter().map(|channel| {
+                        let selected = channel == self.channel;
+                        div()
+                            .id(channel.as_str())
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                            .text_color(rgb(if selected { ACCENT } else { MUTED }))
+                            .when(selected, |button| button.bg(rgb(SURFACE)))
+                            .hover(|button| button.bg(rgb(SURFACE)))
+                            .on_click(cx.listener(move |hub, _, _, cx| {
+                                hub.set_channel(channel, cx);
+                            }))
+                            .child(match channel {
+                                Channel::Tmux => "tmux pane",
+                                Channel::Window => "focused window",
+                            })
+                    })),
+            )
+    }
+
     fn render_duck_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -599,6 +675,7 @@ impl Render for Hub {
                     .border_color(rgb(BORDER))
                     .child(self.render_status())
                     .child(self.render_sessions(cx))
+                    .child(self.render_channel_control(cx))
                     .child(self.render_duck_control(cx))
                     .child(self.render_footer()),
             )

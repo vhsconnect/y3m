@@ -39,6 +39,7 @@
           rust-analyzer
           rustc
           rustfmt
+          wtype
           zig
         ];
         nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];

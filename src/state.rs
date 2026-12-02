@@ -2,7 +2,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use crate::channel::Channel;
+
 const DUCK_PERCENT_FILE: &str = "duck-percent";
+const CHANNEL_FILE: &str = "channel";
 
 pub fn directory() -> PathBuf {
     let state_home = std::env::var_os("XDG_STATE_HOME")
@@ -19,6 +22,15 @@ pub fn load_duck_percent() -> Option<u8> {
 pub fn save_duck_percent(percent: u8) -> io::Result<()> {
     fs::create_dir_all(directory())?;
     fs::write(directory().join(DUCK_PERCENT_FILE), percent.to_string())
+}
+
+pub fn load_channel() -> Option<Channel> {
+    Channel::parse(&fs::read_to_string(directory().join(CHANNEL_FILE)).ok()?)
+}
+
+pub fn save_channel(channel: Channel) -> io::Result<()> {
+    fs::create_dir_all(directory())?;
+    fs::write(directory().join(CHANNEL_FILE), channel.as_str())
 }
 
 pub fn parse_percent(value: &str) -> Option<u8> {

@@ -7,6 +7,7 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::channel::Channel;
 use crate::state;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub enum Command {
     View(String),
     /// Playback volume while speaking, in percent.
     Duck(u8),
+    /// Where transcripts are delivered.
+    Channel(Channel),
 }
 
 impl Command {
@@ -34,6 +37,7 @@ impl Command {
             ("unpin", None) => Self::Unpin,
             ("view", Some(session)) => Self::View(session.to_owned()),
             ("duck", Some(percent)) => Self::Duck(state::parse_percent(percent)?),
+            ("channel", Some(channel)) => Self::Channel(Channel::parse(channel)?),
             _ => return None,
         };
         words.next().is_none().then_some(command)
@@ -48,6 +52,7 @@ impl Command {
             Self::Unpin => "unpin".into(),
             Self::View(session) => format!("view {session}"),
             Self::Duck(percent) => format!("duck {percent}"),
+            Self::Channel(channel) => format!("channel {}", channel.as_str()),
         }
     }
 }
@@ -107,6 +112,7 @@ mod tests {
             Command::Unpin,
             Command::View("main".into()),
             Command::Duck(40),
+            Command::Channel(Channel::Window),
         ] {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
         }
@@ -131,6 +137,8 @@ mod tests {
             "duck",
             "duck 101",
             "duck loud",
+            "channel",
+            "channel smoke",
         ] {
             assert_eq!(Command::parse(line), None, "{line:?}");
         }
