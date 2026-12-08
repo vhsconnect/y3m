@@ -30,6 +30,7 @@ usage:
   y3m quit                  stop the running hub
   y3m ptt <down|up|toggle>  drive push-to-talk
   y3m channel <tmux|window> send transcripts to a tmux pane, or type them into the focused window
+  y3m output <name|auto>   the sink y3m plays through; auto lets WirePlumber pick
   y3m pin <pane-id>         send dictation to one tmux pane, e.g. %12
   y3m unpin                 follow the focused tmux pane again
   y3m view <session>        show a tmux session in the window
@@ -74,7 +75,7 @@ fn start(show_window: bool) -> Result<()> {
     let (command_sender, commands) = async_channel::unbounded();
     ipc::listen(command_sender)?;
     let (audio_sender, audio_events) = async_channel::unbounded();
-    let audio = audio::spawn(audio_sender)?;
+    let audio = audio::spawn(audio_sender, config.output.clone())?;
     let (stt_sender, stt_events) = async_channel::unbounded();
     let recordings = stt::spawn(config.model_path(), stt_sender);
     let services = Services {

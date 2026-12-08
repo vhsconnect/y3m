@@ -42,7 +42,7 @@ One crate, one process, five threads.
 | `dictation.rs` | main | The push-to-talk state machine (idle → recording → transcribing) and its settings |
 | `hub.rs` | main | The optional window: sidebar, controls, session view |
 | `terminal.rs` | main | Binds the embedded Ghostty terminal to this GPUI version |
-| `audio.rs` | `y3m-audio` | PipeWire loop: virtual sink, ducking, microphone capture |
+| `audio.rs` | `y3m-audio` | PipeWire loop: virtual sink, output choice, ducking, microphone capture |
 | `stt.rs` | `y3m-stt` | Loads the Whisper model once, transcribes recordings from a queue |
 | `ipc.rs` | `y3m-ipc` | Unix socket that accepts commands from other processes |
 | `notify.rs` | `y3m-notify` | Desktop notifications through `notify-send`, in order |
@@ -71,13 +71,31 @@ talk to tmux unless the tmux channel needs a target.
 The app loads PipeWire's loopback module inside its own process. The capture
 side is a sink named `y3m`; the playback side, `y3m.playback`, is an ordinary
 output stream. The hub makes `y3m` the configured default sink, so every
-application plays into it, and WirePlumber links the playback side to the best
-hardware output. It will not link the playback stream back to its own sink
-because both ends share a link group.
+application plays into it, and WirePlumber links the playback side to the
+chosen sink, or the best hardware output when none is chosen.
 
 Ducking is a volume change on `y3m.playback`. The level is a percentage of
 perceived loudness (10 dB per halving), not the cubic scale mixers display,
 where 25% is already about −36 dB and sounds like silence.
+
+### Choosing where y3m plays
+
+WirePlumber links `y3m.playback` to the sink chosen under *playback goes to*
+in the sidebar. The choice is a PipeWire `node.name`, written back to the
+config file as `output` so it survives a restart, and applied at once: the hub
+sets the stream's `target.object` metadata, which is also how mixers move a
+stream. `y3m output <name>` and `y3m output auto` do the same without a window.
+With no choice, WirePlumber links the stream to the best other output. It never
+links it back into the `y3m` sink, because both ends carry the same
+`node.link-group`.
+
+The footer shows where the stream is actually going. That can differ from the
+choice for a moment, and it is the thing to check when a DSP such as JamesDSP
+is in the chain: such tools route every new stream through themselves, which
+with `y3m` as the default output makes a loop (app → DSP → `y3m` → DSP) and
+silences the hardware. Picking the hardware sink explicitly breaks the loop:
+app → DSP → `y3m` → hardware. The hub re-asserts the choice a few times if
+another tool links the stream elsewhere as it appears.
 
 Because both streams belong to the hub process, they disappear when it exits
 and audio falls back to the hardware sink. The previous default is handed back
@@ -146,7 +164,7 @@ y3m                        start the hub and open its window
 y3m daemon                 start the hub with no window
 y3m show | quit            open the window of, or stop, the running hub
 y3m ptt <down|up|toggle>   y3m channel <tmux|window>
-y3m pin <pane-id>          y3m unpin
+y3m pin <pane-id>          y3m output <node name|auto>
 y3m view <session>         y3m duck <0-100>
 ```
 
@@ -171,13 +189,19 @@ notifications = true
 
 # Whisper model file. Defaults to ggml-small.en.bin in the data directory.
 # model = "~/models/ggml-base.en.bin"
+
+# PipeWire node name of the sink y3m plays through. Unset, WirePlumber picks the
+# best other output. The sidebar's "playback goes to" list writes this key.
+# output = "alsa_output.usb-Feixiang_USB_HIFI_Audio-01.analog-stereo"
 ```
 
 The file gives the starting values. Changing the channel or the ducking level
 from the sidebar or the command line lasts until the hub stops; it is not
-written back. A misspelled key or an out-of-range value is an error: the hub
-still starts, on the defaults, and reports the problem in the window and as a
-notification. `y3m config` prints the path and the settings the file yields.
+written back. The output sink is the exception: the sidebar and `y3m output`
+store it in the file. A misspelled key or an out-of-range value is an error:
+the hub still starts, on the defaults, and reports the problem in the window
+and as a notification. `y3m config` prints the path and the settings the file
+yields.
 
 ## Optimizations
 

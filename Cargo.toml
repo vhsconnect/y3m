@@ -13,4 +13,5 @@ libc = "0.2"
 pipewire = "0.10"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+toml_edit = "0.25"
 whisper-rs = "0.16"

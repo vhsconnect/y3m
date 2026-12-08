@@ -30,6 +30,7 @@ binary is `./target/release/y3m`.
 | `y3m quit` | Stop the running hub |
 | `y3m ptt <down\|up\|toggle>` | Start or stop recording |
 | `y3m channel <tmux\|window>` | Send transcripts to a tmux pane, or type them into the focused window |
+| `y3m output <node name\|auto>` | The sink y3m plays through; `auto` lets WirePlumber pick. Stored in the config file |
 | `y3m pin <pane-id>` | Send dictation to one tmux pane, for example `%12` |
 | `y3m unpin` | Follow the most recently used tmux pane again |
 | `y3m view <session>` | Show a tmux session in the window |
@@ -38,7 +39,7 @@ binary is `./target/release/y3m`.
 | `y3m fetch-model` | Download the speech model |
 
 `channel`, `pin` and `duck` last until the hub stops. Starting values come from
-`~/.config/y3m/config.toml`.
+`~/.config/y3m/config.toml`; `output` is written back to it when changed.
 
 To hold a key to talk in sway:
 

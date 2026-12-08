@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use gpui::{Context, Subscription, Task};
 
-use crate::audio::{AudioCommand, AudioEvent, AudioHandle};
+use crate::audio::{AudioCommand, AudioEvent, AudioHandle, Output};
 use crate::channel::{self, Channel};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::ipc::Command;
 use crate::notify::Notifier;
 use crate::stt::{SAMPLE_RATE, SttEvent};
@@ -40,6 +40,17 @@ pub enum SttStatus {
     Unavailable(String),
 }
 
+impl SttStatus {
+    /// Why transcription is unavailable, when it is.
+    fn problem(&self) -> Option<String> {
+        match self {
+            Self::Loading => Some("still loading".to_owned()),
+            Self::Unavailable(reason) => Some(reason.clone()),
+            Self::Ready => None,
+        }
+    }
+}
+
 pub enum SinkStatus {
     Starting,
     Active,
@@ -66,6 +77,14 @@ pub struct Dictation {
     notice: Option<String>,
     stt: SttStatus,
     sink: SinkStatus,
+    /// The sinks `y3m` could play through, as the audio thread last reported them.
+    outputs: Vec<Output>,
+    /// The sink chosen for `y3m`'s output; `None` leaves the choice to WirePlumber.
+    output: Option<String>,
+    /// Where `y3m.playback` is linked right now, as a `node.name`.
+    output_linked: Option<String>,
+    /// Whether the output list is expanded in the window.
+    outputs_open: bool,
     audio: AudioHandle,
     recordings: mpsc::Sender<Vec<f32>>,
     notifier: Notifier,
@@ -93,6 +112,10 @@ impl Dictation {
             notice: None,
             stt: SttStatus::Loading,
             sink: SinkStatus::Starting,
+            outputs: Vec::new(),
+            output: config.output.clone(),
+            output_linked: None,
+            outputs_open: false,
             audio: services.audio,
             recordings: services.recordings,
             notifier: Notifier::spawn(config.notifications),
@@ -141,6 +164,51 @@ impl Dictation {
         &self.sink
     }
 
+    /// The sinks `y3m` could play through.
+    pub fn outputs(&self) -> &[Output] {
+        &self.outputs
+    }
+
+    /// The sink chosen for `y3m`'s output, as a `node.name`; `None` leaves the choice to
+    /// WirePlumber.
+    pub fn output(&self) -> Option<&str> {
+        self.output.as_deref()
+    }
+
+    /// The description of the sink `y3m.playback` is linked to, when it is linked.
+    pub fn output_linked(&self) -> Option<&str> {
+        let name = self.output_linked.as_deref()?;
+        Some(
+            self.outputs
+                .iter()
+                .find(|output| output.name == name)
+                .map_or(name, |output| output.description.as_str()),
+        )
+    }
+
+    pub fn outputs_open(&self) -> bool {
+        self.outputs_open
+    }
+
+    /// Expands or collapses the output list in the window.
+    pub fn toggle_outputs(&mut self, cx: &mut Context<Self>) {
+        self.outputs_open = !self.outputs_open;
+        cx.notify();
+    }
+
+    /// Sends `y3m`'s output through the sink named `output`, or back to WirePlumber's choice when
+    /// `None`, and stores the choice in the config file so it survives a restart.
+    pub fn set_output(&mut self, output: Option<&str>, cx: &mut Context<Self>) {
+        self.output = output.map(str::to_owned);
+        self.outputs_open = false;
+        if let Err(error) = config::Config::set_output(output) {
+            self.set_notice(format!("save the output setting: {error:#}"), cx);
+        }
+        self.audio
+            .send(AudioCommand::SetOutput(self.output.clone()));
+        cx.notify();
+    }
+
     /// Handles the commands that need no window; the rest are ignored.
     pub fn handle(&mut self, command: Command, cx: &mut Context<Self>) {
         match (command, self.phase) {
@@ -150,6 +218,7 @@ impl Dictation {
             (Command::Unpin, _) => self.set_pinned_pane(None, cx),
             (Command::Duck(percent), _) => self.set_duck_percent(percent, cx),
             (Command::Channel(channel), _) => self.set_channel(channel, cx),
+            (Command::Output(output), _) => self.set_output(output.as_deref(), cx),
             _ => {}
         }
     }
@@ -198,8 +267,8 @@ impl Dictation {
 
     fn start_recording(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        if !matches!(self.stt, SttStatus::Ready) {
-            return self.fail("speech model is not ready");
+        if let Some(problem) = self.stt.problem() {
+            return self.fail(format!("speech model is not ready: {problem}"));
         }
         let Some(target) = self.resolve_destination() else {
             return self.fail("no tmux pane to send to");
@@ -251,6 +320,8 @@ impl Dictation {
             AudioEvent::SinkReady => self.sink = SinkStatus::Active,
             AudioEvent::Bypassed => self.sink = SinkStatus::Bypassed,
             AudioEvent::Failed(error) => self.sink = SinkStatus::Failed(error),
+            AudioEvent::Outputs(outputs) => self.outputs = outputs,
+            AudioEvent::OutputLinked(name) => self.output_linked = name,
             AudioEvent::Captured(samples) => {
                 if self.phase != Phase::Transcribing {
                     return;
@@ -268,7 +339,11 @@ impl Dictation {
     fn on_stt(&mut self, event: SttEvent, cx: &mut Context<Self>) {
         match event {
             SttEvent::Ready => self.stt = SttStatus::Ready,
-            SttEvent::Unavailable(reason) => self.stt = SttStatus::Unavailable(reason),
+            // Sent once at startup; without a window this notification is the only sign.
+            SttEvent::Unavailable(reason) => {
+                self.stt = SttStatus::Unavailable(reason.clone());
+                self.fail(reason);
+            }
             SttEvent::Failed(error) => self.fail(error),
             SttEvent::Transcript(text) => match self.target.take() {
                 Some(destination) if !text.is_empty() => {

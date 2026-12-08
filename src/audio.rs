@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs;
 use std::io::Cursor;
@@ -14,11 +15,13 @@ use pipewire as pw;
 use pw::metadata::Metadata;
 use pw::node::Node;
 use pw::properties::properties;
+use pw::registry::GlobalObject;
 use pw::spa;
 use pw::types::ObjectType;
 use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Property, Value, ValueArray};
 use spa::support::system::IoFlags;
+use spa::utils::dict::DictRef;
 
 use crate::stt::SAMPLE_RATE;
 
@@ -27,6 +30,13 @@ const PLAYBACK_NAME: &str = "y3m.playback";
 const CONFIGURED_SINK_KEY: &str = "default.configured.audio.sink";
 const OWN_SINK_VALUE: &str = r#"{"name":"y3m"}"#;
 const JSON_TYPE: &str = "Spa:String:JSON";
+/// WirePlumber reads this metadata entry, for a stream's node id, as the node name to link to.
+const TARGET_KEY: &str = "target.object";
+const LEGACY_TARGET_KEY: &str = "target.node";
+const STRING_TYPE: &str = "Spa:String";
+/// How often the output is re-asserted after the stream is linked elsewhere; another tool may
+/// also be setting the target when the stream appears.
+const MAX_TARGET_ASSERTS: u8 = 4;
 
 /// Perceived loudness halves for every 10 dB of attenuation.
 const LOUDNESS_EXPONENT: f32 = 1.661;
@@ -41,6 +51,8 @@ pub enum AudioCommand {
     Duck(Option<f32>),
     StartCapture,
     StopCapture,
+    /// Node name of the sink `y3m.playback` should be linked to; `None` clears the choice.
+    SetOutput(Option<String>),
     Shutdown,
 }
 
@@ -50,9 +62,22 @@ pub enum AudioEvent {
     SinkReady,
     /// Something else changed the default output, so playback no longer passes through the sink.
     Bypassed,
+    /// The sinks other than `y3m` that exist now.
+    Outputs(Vec<Output>),
+    /// The node name of the sink `y3m.playback` is linked to, or `None` when it is unlinked.
+    OutputLinked(Option<String>),
     /// Mono f32 samples at [`SAMPLE_RATE`].
     Captured(Vec<f32>),
     Failed(String),
+}
+
+/// A sink the user can send `y3m`'s output through.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Output {
+    /// The PipeWire `node.name`, which is what the config file stores.
+    pub name: String,
+    /// The name mixers show.
+    pub description: String,
 }
 
 pub struct AudioHandle {
@@ -74,12 +99,15 @@ impl AudioHandle {
     }
 }
 
-pub fn spawn(events: async_channel::Sender<AudioEvent>) -> Result<AudioHandle> {
+pub fn spawn(
+    events: async_channel::Sender<AudioEvent>,
+    output: Option<String>,
+) -> Result<AudioHandle> {
     let (commands, receiver) = pw::channel::channel();
     let thread = thread::Builder::new()
         .name("y3m-audio".into())
         .spawn(move || {
-            if let Err(error) = run(receiver, events.clone()) {
+            if let Err(error) = run(receiver, events.clone(), output) {
                 let _ = events.send_blocking(AudioEvent::Failed(format!("{error:#}")));
             }
         })
@@ -88,6 +116,85 @@ pub fn spawn(events: async_channel::Sender<AudioEvent>) -> Result<AudioHandle> {
         commands,
         thread: Some(thread),
     })
+}
+
+/// The nodes and links the registry has shown, enough to list the sinks and to tell where
+/// `y3m.playback` is actually going.
+#[derive(Default)]
+struct Catalog {
+    /// `node.name` by global id.
+    names: HashMap<u32, String>,
+    /// Link global id → (output node id, input node id).
+    links: HashMap<u32, (u32, u32)>,
+    /// Sinks other than our own: `node.name` → `node.description`.
+    sinks: BTreeMap<String, String>,
+}
+
+impl Catalog {
+    /// Records a new global; true when the sinks or the links changed.
+    fn add(&mut self, global: &GlobalObject<&DictRef>) -> bool {
+        let Some(props) = &global.props else {
+            return false;
+        };
+        match global.type_ {
+            ObjectType::Node => {
+                let Some(name) = props.get("node.name") else {
+                    return false;
+                };
+                self.names.insert(global.id, name.to_owned());
+                if props.get("media.class") == Some("Audio/Sink") && name != SINK_NAME {
+                    let description = props.get("node.description").unwrap_or(name);
+                    return self
+                        .sinks
+                        .insert(name.to_owned(), description.to_owned())
+                        .is_none_or(|old| old != description);
+                }
+            }
+            ObjectType::Link => {
+                let ends = props
+                    .get("link.output.node")
+                    .zip(props.get("link.input.node"))
+                    .and_then(|(out, input)| Some((out.parse().ok()?, input.parse().ok()?)));
+                if let Some(ends) = ends {
+                    return self.links.insert(global.id, ends).is_none();
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Forgets a removed global; true when the sinks or the links changed.
+    fn remove(&mut self, id: u32) -> bool {
+        let changed = self.links.remove(&id).is_some();
+        if let Some(name) = self.names.remove(&id)
+            && self.sinks.contains_key(&name)
+            && !self.names.values().any(|other| other == &name)
+        {
+            self.sinks.remove(&name);
+            return true;
+        }
+        changed
+    }
+
+    fn outputs(&self) -> Vec<Output> {
+        self.sinks
+            .iter()
+            .map(|(name, description)| Output {
+                name: name.clone(),
+                description: description.clone(),
+            })
+            .collect()
+    }
+
+    /// The `node.name` of the first sink that `node` is linked to, if any.
+    fn linked_to(&self, node: Option<u32>) -> Option<String> {
+        let node = node?;
+        self.links
+            .values()
+            .find(|(output, _)| *output == node)
+            .and_then(|(_, input)| self.names.get(input).cloned())
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +209,15 @@ struct Routing {
     sink_present: bool,
     claimed: bool,
     ducked_to: Option<f32>,
+    /// Global id of `y3m.playback`, the subject of its `target.object` entry.
+    playback_id: Option<u32>,
+    /// The sink the user chose for `y3m.playback`; `None` leaves the choice to WirePlumber.
+    output: Option<String>,
+    /// Where `y3m.playback` was linked at the last report.
+    linked_to: Option<String>,
+    target_asserts: u8,
+    reported_outputs: Vec<Output>,
+    catalog: Catalog,
 }
 
 impl Routing {
@@ -126,6 +242,7 @@ impl Routing {
             Some(OWN_SINK_VALUE),
         );
         self.claimed = true;
+        self.apply_output();
         let _ = events.send_blocking(AudioEvent::SinkReady);
     }
 
@@ -173,11 +290,64 @@ impl Routing {
             playback.set_param(spa::param::ParamType::Props, 0, pod);
         }
     }
+
+    fn set_output(&mut self, output: Option<String>) {
+        self.output = output;
+        self.target_asserts = 0;
+        self.apply_output();
+    }
+
+    /// Writes the chosen sink as `y3m.playback`'s target, or clears the entries so that
+    /// WirePlumber picks. WirePlumber moves an existing stream when these change. `target.node`
+    /// is the older key; it is consulted only when `target.object` is empty, and it is cleared
+    /// either way so that no other tool's choice lingers.
+    fn apply_output(&self) {
+        let (Some(metadata), Some(id)) = (&self.metadata, self.playback_id) else {
+            return;
+        };
+        match &self.output {
+            Some(name) => {
+                metadata.set_property(id, TARGET_KEY, Some(STRING_TYPE), Some(name));
+                metadata.set_property(id, LEGACY_TARGET_KEY, None, None);
+            }
+            None => {
+                metadata.set_property(id, TARGET_KEY, None, None);
+                metadata.set_property(id, LEGACY_TARGET_KEY, None, None);
+            }
+        }
+    }
+
+    /// Reports the sinks and where `y3m.playback` is going, and has the chosen sink re-asserted
+    /// when something else, such as a DSP that routes new streams through itself, linked it
+    /// elsewhere meanwhile.
+    fn report_outputs(&mut self, events: &async_channel::Sender<AudioEvent>) {
+        let linked_to = self.catalog.linked_to(self.playback_id);
+        if linked_to != self.linked_to {
+            self.linked_to = linked_to.clone();
+            let _ = events.send_blocking(AudioEvent::OutputLinked(linked_to));
+        }
+        let outputs = self.catalog.outputs();
+        if outputs != self.reported_outputs {
+            self.reported_outputs = outputs.clone();
+            let _ = events.send_blocking(AudioEvent::Outputs(outputs));
+        }
+        if let Some(name) = &self.output
+            && self
+                .linked_to
+                .as_deref()
+                .is_some_and(|linked| linked != name)
+            && self.target_asserts < MAX_TARGET_ASSERTS
+        {
+            self.target_asserts += 1;
+            self.apply_output();
+        }
+    }
 }
 
 fn run(
     commands: pw::channel::Receiver<AudioCommand>,
     events: async_channel::Sender<AudioEvent>,
+    output: Option<String>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create pipewire loop")?;
@@ -186,7 +356,10 @@ fn run(
     let core = context.connect_rc(None).context("connect to pipewire")?;
     let registry = core.get_registry_rc().context("get pipewire registry")?;
 
-    let routing = Rc::new(RefCell::new(Routing::default()));
+    let routing = Rc::new(RefCell::new(Routing {
+        output: output.clone(),
+        ..Routing::default()
+    }));
     let metadata_listener = Rc::new(RefCell::new(None));
     let metadata_sync = Rc::new(Cell::new(None));
     let shutdown_sync = Rc::new(Cell::new(None));
@@ -222,6 +395,7 @@ fn run(
             let metadata_listener = metadata_listener.clone();
             let metadata_sync = metadata_sync.clone();
             move |global| {
+                let catalog_changed = routing.borrow_mut().catalog.add(global);
                 let Some(props) = global.props else {
                     return;
                 };
@@ -259,17 +433,33 @@ fn run(
                             };
                             let mut routing = routing.borrow_mut();
                             routing.playback = Some(node);
+                            routing.playback_id = Some(global.id);
                             routing.apply_volume();
+                            routing.apply_output();
+                            routing.report_outputs(&events);
                         }
                         _ => {}
                     },
                     _ => {}
                 }
+                if catalog_changed {
+                    routing.borrow_mut().report_outputs(&events);
+                }
+            }
+        })
+        .global_remove({
+            let routing = routing.clone();
+            let events = events.clone();
+            move |id| {
+                let mut routing = routing.borrow_mut();
+                if routing.catalog.remove(id) {
+                    routing.report_outputs(&events);
+                }
             }
         })
         .register();
 
-    load_virtual_sink(&context)?;
+    load_virtual_sink(&context, output.as_deref())?;
 
     let recording = Rc::new(Cell::new(false));
     let samples = Rc::new(RefCell::new(Vec::<f32>::new()));
@@ -351,6 +541,7 @@ fn run(
         let begin_shutdown = begin_shutdown.clone();
         move |command| match command {
             AudioCommand::Duck(ducked_to) => routing.borrow_mut().set_ducked(ducked_to),
+            AudioCommand::SetOutput(output) => routing.borrow_mut().set_output(output),
             AudioCommand::StartCapture => {
                 samples.borrow_mut().clear();
                 recording.set(true);
@@ -387,23 +578,31 @@ fn run(
 }
 
 /// Loads a loopback whose capture side is a sink and whose playback side WirePlumber links to
-/// the best hardware output. Both streams live in this process, so they vanish with it.
-fn load_virtual_sink(context: &pw::context::Context) -> Result<()> {
+/// `target`, or to the best other output. Both streams live in this process, so they vanish with
+/// it. They share a link group, which is what stops WirePlumber from linking the playback side
+/// back into the sink.
+fn load_virtual_sink(context: &pw::context::Context, target: Option<&str>) -> Result<()> {
     let name = CString::new("libpipewire-module-loopback")?;
+    let target = match target {
+        Some(name) => format!("target.object = \"{name}\"\n"),
+        None => String::new(),
+    };
     let args = CString::new(format!(
         r#"{{
             audio.position = [ FL FR ]
             capture.props = {{
                 node.name = "{SINK_NAME}"
                 node.description = "y3m"
+                node.link-group = "{SINK_NAME}"
                 media.class = "Audio/Sink"
             }}
             playback.props = {{
                 node.name = "{PLAYBACK_NAME}"
                 node.description = "y3m output"
+                node.link-group = "{SINK_NAME}"
                 node.passive = true
                 state.restore-props = false
-            }}
+                {target}}}
         }}"#
     ))?;
     // SAFETY: both strings are valid for the call and the context outlives the module, which
@@ -550,5 +749,46 @@ mod tests {
         assert!((decibels(linear_gain(0.25)) + 20.0).abs() < 0.1);
         assert_eq!(linear_gain(1.0), 1.0);
         assert_eq!(linear_gain(7.0), 1.0);
+    }
+
+    #[test]
+    fn catalog_follows_the_playback_link() {
+        let mut catalog = Catalog::default();
+        catalog.names.insert(59, "alsa_output.usb".into());
+        catalog.names.insert(90, "jamesdsp_sink".into());
+        catalog
+            .sinks
+            .insert("jamesdsp_sink".into(), "JamesDSP Sink".into());
+        assert_eq!(catalog.linked_to(Some(129)), None);
+
+        catalog.links.insert(7, (129, 90));
+        assert_eq!(
+            catalog.linked_to(Some(129)).as_deref(),
+            Some("jamesdsp_sink")
+        );
+        assert_eq!(catalog.linked_to(None), None);
+        assert_eq!(
+            catalog.outputs(),
+            vec![Output {
+                name: "jamesdsp_sink".into(),
+                description: "JamesDSP Sink".into(),
+            }]
+        );
+
+        catalog.names.insert(61, "jamesdsp_sink".into());
+        assert!(
+            !catalog.remove(90),
+            "the sink stays while another node has its name"
+        );
+        assert_eq!(
+            catalog.sinks.len(),
+            1,
+            "a sink stays while another node has its name"
+        );
+        assert!(catalog.remove(61));
+        assert!(catalog.sinks.is_empty());
+        assert!(catalog.remove(7));
+        assert_eq!(catalog.linked_to(Some(129)), None);
+        assert!(!catalog.remove(404));
     }
 }

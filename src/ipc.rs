@@ -23,6 +23,8 @@ pub enum Command {
     Duck(u8),
     /// Where transcripts are delivered.
     Channel(Channel),
+    /// Node name of the sink `y3m` plays through; `None` leaves the choice to WirePlumber.
+    Output(Option<String>),
     /// Open the hub window, or bring it forward.
     Show,
     /// Stop the hub.
@@ -41,6 +43,8 @@ impl Command {
             ("view", Some(session)) => Self::View(session.to_owned()),
             ("duck", Some(percent)) => Self::Duck(parse_percent(percent)?),
             ("channel", Some(channel)) => Self::Channel(Channel::parse(channel)?),
+            ("output", Some("auto")) => Self::Output(None),
+            ("output", Some(name)) => Self::Output(Some(name.to_owned())),
             ("show", None) => Self::Show,
             ("quit", None) => Self::Quit,
             _ => return None,
@@ -58,6 +62,8 @@ impl Command {
             Self::View(session) => format!("view {session}"),
             Self::Duck(percent) => format!("duck {percent}"),
             Self::Channel(channel) => format!("channel {}", channel.as_str()),
+            Self::Output(None) => "output auto".into(),
+            Self::Output(Some(name)) => format!("output {name}"),
             Self::Show => "show".into(),
             Self::Quit => "quit".into(),
         }
@@ -124,6 +130,8 @@ mod tests {
             Command::View("main".into()),
             Command::Duck(40),
             Command::Channel(Channel::Window),
+            Command::Output(None),
+            Command::Output(Some("alsa_output.usb".into())),
             Command::Show,
             Command::Quit,
         ] {
@@ -154,6 +162,8 @@ mod tests {
             "duck 2.5",
             "channel",
             "channel smoke",
+            "output",
+            "output auto now",
             "show now",
             "quit now",
         ] {

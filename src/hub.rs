@@ -365,6 +365,78 @@ impl Hub {
         )
     }
 
+    /// A dropdown over the sinks: the current choice, and beneath it the choices when expanded.
+    fn render_output_control(&self, dictation: &Dictation, cx: &Context<Self>) -> impl IntoElement {
+        let chosen = self.output_description(dictation, dictation.output());
+        let toggle = choice(
+            "output",
+            format!(
+                "{chosen}  {}",
+                if dictation.outputs_open() {
+                    "▴"
+                } else {
+                    "▾"
+                }
+            ),
+            dictation.outputs_open(),
+        )
+        .on_click(cx.listener(|hub, _, _, cx| {
+            hub.dictation
+                .update(cx, |dictation, cx| dictation.toggle_outputs(cx));
+        }));
+        let mut control = control("playback goes to".to_owned(), [toggle]);
+        if dictation.outputs_open() {
+            let automatic = option(
+                ("output", usize::MAX),
+                "automatic (WirePlumber picks)",
+                dictation.output().is_none(),
+            )
+            .on_click(cx.listener(|hub, _, _, cx| {
+                hub.dictation
+                    .update(cx, |dictation, cx| dictation.set_output(None, cx));
+            }));
+            let sinks = dictation
+                .outputs()
+                .iter()
+                .enumerate()
+                .map(|(index, output)| {
+                    let name = output.name.clone();
+                    option(
+                        ("output", index),
+                        SharedString::from(output.description.clone()),
+                        dictation.output() == Some(output.name.as_str()),
+                    )
+                    .on_click(cx.listener(move |hub, _, _, cx| {
+                        hub.dictation
+                            .update(cx, |dictation, cx| dictation.set_output(Some(&name), cx));
+                    }))
+                });
+            control = control.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(automatic)
+                    .children(sinks),
+            );
+        }
+        control
+    }
+
+    /// The mixer name of the sink `name`, when it is one of the listed sinks.
+    fn output_description(&self, dictation: &Dictation, name: Option<&str>) -> String {
+        name.and_then(|name| {
+            dictation
+                .outputs()
+                .iter()
+                .find(|output| output.name == name)
+        })
+        .map_or_else(
+            || "automatic".to_owned(),
+            |output| output.description.clone(),
+        )
+    }
+
     fn render_footer(&self, dictation: &Dictation) -> impl IntoElement {
         let stt = match dictation.stt() {
             SttStatus::Loading => ("speech: loading model".to_owned(), MUTED),
@@ -379,6 +451,15 @@ impl Hub {
                 ACCENT,
             ),
             SinkStatus::Failed(error) => (format!("ducking: {error}"), RECORDING),
+        };
+        // The chosen sink is only in effect once the stream is linked to it.
+        let chosen = self.output_description(dictation, dictation.output());
+        let output = match (dictation.output().is_none(), dictation.output_linked()) {
+            (false, Some(linked)) if linked == chosen => (format!("output: {linked}"), READY),
+            (false, Some(linked)) => (format!("output: {chosen} (→ {linked})"), ACCENT),
+            (true, Some(linked)) => (format!("output: automatic → {linked}"), MUTED),
+            (false, None) => (format!("output: {chosen} (not linked)"), MUTED),
+            (true, None) => ("output: automatic, not linked".to_owned(), MUTED),
         };
         div()
             .flex()
@@ -401,6 +482,7 @@ impl Hub {
             )
             .child(line(stt.0, stt.1))
             .child(line(sink.0, sink.1))
+            .child(line(output.0, output.1))
     }
 }
 
@@ -430,6 +512,7 @@ impl Render for Hub {
                     .child(self.render_sessions(dictation, cx))
                     .child(self.render_channel_control(dictation, cx))
                     .child(self.render_duck_control(dictation, cx))
+                    .child(self.render_output_control(dictation, cx))
                     .child(self.render_footer(dictation)),
             )
             .child(match terminal {
@@ -446,7 +529,7 @@ impl Render for Hub {
     }
 }
 
-fn control(label: String, buttons: impl IntoIterator<Item = impl IntoElement>) -> impl IntoElement {
+fn control(label: String, buttons: impl IntoIterator<Item = impl IntoElement>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -457,6 +540,27 @@ fn control(label: String, buttons: impl IntoIterator<Item = impl IntoElement>) -
         .text_xs()
         .child(line(label, MUTED))
         .child(div().flex().gap_1().children(buttons))
+}
+
+/// One row of an expanded dropdown.
+fn option(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER }))
+        .text_color(rgb(if selected { ACCENT } else { MUTED }))
+        .when(selected, |row| row.bg(rgb(SURFACE)))
+        .hover(|row| row.bg(rgb(SURFACE)))
+        .child(label.into())
 }
 
 fn choice(
