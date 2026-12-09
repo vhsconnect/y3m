@@ -41,6 +41,14 @@ binary is `./target/release/y3m`.
 `channel`, `pin` and `duck` last until the hub stops. Starting values come from
 `~/.config/y3m/config.toml`; `output` is written back to it when changed.
 
+In the window, these keys work even while a watched terminal has focus, so
+that terminal never receives them:
+
+| Key | What it does |
+|---|---|
+| `Ctrl+H` / `Ctrl+L` | Watch the previous or next session |
+| `Ctrl+K` / `Ctrl+J` | Step to the previous or next pane of the watched session, switching to its window |
+
 To hold a key to talk in sway:
 
 ```
