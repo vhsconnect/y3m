@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Stateful, Subscription,
-    Task, TitlebarOptions, Window, WindowHandle, WindowOptions, div, prelude::*, px, rgb,
+    App, Context, Div, ElementId, Entity, FocusHandle, FontWeight, Hsla, KeyBinding, SharedString,
+    Stateful, Subscription, Task, TitlebarOptions, Window, WindowHandle, WindowOptions, actions,
+    div, prelude::*, px, rgb,
 };
 use gpui_libghostty::{TerminalConfiguration, TerminalOptions};
 
@@ -25,6 +26,20 @@ const RECORDING: u32 = 0xfb4934;
 const BUSY: u32 = 0x83a598;
 const READY: u32 = 0xb8bb26;
 
+const KEY_CONTEXT: &str = "Hub";
+
+actions!(hub, [PreviousSession, NextSession, PreviousPane, NextPane]);
+
+/// Bindings that reach the hub even while an embedded terminal has focus.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-h", PreviousSession, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-l", NextSession, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-k", PreviousPane, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-j", NextPane, Some(KEY_CONTEXT)),
+    ]);
+}
+
 struct SessionView {
     session: String,
     terminal: Entity<Terminal>,
@@ -35,7 +50,10 @@ pub struct Hub {
     dictation: Entity<Dictation>,
     snapshot: Snapshot,
     viewed_session: Option<String>,
+    /// The pane last picked in the viewed session, by click or by keyboard.
+    viewed_pane: Option<String>,
     views: Vec<SessionView>,
+    focus: FocusHandle,
     _poll: Task<()>,
     _dictation_changed: Subscription,
 }
@@ -60,21 +78,26 @@ pub fn show(
             ..Default::default()
         };
         let dictation = dictation.clone();
-        *window = Some(cx.open_window(options, |_, cx| cx.new(|cx| Hub::new(dictation, cx)))?);
+        *window = Some(cx.open_window(options, |window, cx| {
+            cx.new(|cx| Hub::new(dictation, window, cx))
+        })?);
         cx.activate(true);
     }
     Ok(())
 }
 
 impl Hub {
-    fn new(dictation: Entity<Dictation>, cx: &mut Context<Self>) -> Self {
-        let poll = cx.spawn(async move |this, cx| {
+    fn new(dictation: Entity<Dictation>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let snapshot = cx
                     .background_executor()
                     .spawn(async { tmux::snapshot() })
                     .await;
-                let updated = this.update(cx, |hub, cx| hub.on_snapshot(snapshot, cx));
+                let updated =
+                    this.update_in(cx, |hub, window, cx| hub.on_snapshot(snapshot, window, cx));
                 if updated.is_err() {
                     break;
                 }
@@ -86,13 +109,20 @@ impl Hub {
             dictation,
             snapshot: Snapshot::default(),
             viewed_session: None,
+            viewed_pane: None,
             views: Vec::new(),
+            focus,
             _poll: poll,
             _dictation_changed: dictation_changed,
         }
     }
 
-    fn on_snapshot(&mut self, snapshot: anyhow::Result<Snapshot>, cx: &mut Context<Self>) {
+    fn on_snapshot(
+        &mut self,
+        snapshot: anyhow::Result<Snapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match snapshot {
             Ok(snapshot) => self.snapshot = snapshot,
             Err(error) => {
@@ -114,6 +144,12 @@ impl Hub {
             && !self.views.iter().any(|view| &view.session == viewed)
         {
             self.viewed_session = None;
+            self.focus.focus(window, cx);
+        }
+        if let Some(viewed) = &self.viewed_pane
+            && !self.snapshot.panes.iter().any(|pane| &pane.id == viewed)
+        {
+            self.viewed_pane = None;
         }
         cx.notify();
     }
@@ -123,13 +159,23 @@ impl Hub {
             .update(cx, |dictation, cx| dictation.set_notice(notice, cx));
     }
 
-    pub fn view_session(
+    pub fn view_session(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_view(session, None, window, cx);
+    }
+
+    fn view_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let session = pane.session.clone();
+        self.show_view(&session, Some(pane), window, cx);
+    }
+
+    fn show_view(
         &mut self,
         session: &str,
-        window_index: Option<u32>,
+        pane: Option<Pane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let window_index = pane.as_ref().map(|pane| pane.window_index);
         if self.views.iter().any(|view| view.session == session) {
             if let Some(index) = window_index {
                 self.select_view_window(session.to_owned(), index, cx);
@@ -151,11 +197,51 @@ impl Hub {
         }
         for view in &self.views {
             let visible = view.session == session;
-            view.terminal
-                .update(cx, |terminal, _| terminal.set_visible(visible));
+            view.terminal.update(cx, |terminal, cx| {
+                if visible {
+                    terminal.focus(window, cx);
+                } else {
+                    terminal.set_visible(false);
+                }
+            });
         }
         self.viewed_session = Some(session.to_owned());
+        self.viewed_pane = pane.map(|pane| pane.id);
         cx.notify();
+    }
+
+    fn step_session(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sessions = self.sessions();
+        let current = self
+            .viewed_session
+            .as_deref()
+            .and_then(|viewed| sessions.iter().position(|session| *session == viewed));
+        let Some(index) = cycle(sessions.len(), current, forward) else {
+            return;
+        };
+        let session = sessions[index].to_owned();
+        self.view_session(&session, window, cx);
+    }
+
+    fn step_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.viewed_session.as_deref() else {
+            return;
+        };
+        let panes: Vec<&Pane> = self
+            .snapshot
+            .panes
+            .iter()
+            .filter(|pane| pane.session == session)
+            .collect();
+        let current = self
+            .viewed_pane
+            .as_deref()
+            .and_then(|viewed| panes.iter().position(|pane| pane.id == viewed));
+        let Some(index) = cycle(panes.len(), current, forward) else {
+            return;
+        };
+        let pane = panes[index].clone();
+        self.view_pane(pane, window, cx);
     }
 
     fn select_view_window(&mut self, session: String, index: u32, cx: &mut Context<Self>) {
@@ -261,7 +347,7 @@ impl Hub {
                     .when(viewed, |row| row.bg(rgb(SURFACE)))
                     .hover(|row| row.bg(rgb(SURFACE)))
                     .on_click(cx.listener(move |hub, _, window, cx| {
-                        hub.view_session(&name, None, window, cx);
+                        hub.view_session(&name, window, cx);
                     }))
                     .child(SharedString::from(session.to_owned())),
             );
@@ -273,9 +359,9 @@ impl Hub {
             {
                 let is_target = target == Some(pane.id.as_str());
                 let is_pinned = dictation.pinned_pane() == Some(pane.id.as_str());
+                let is_viewed = self.viewed_pane.as_deref() == Some(pane.id.as_str());
                 let id = pane.id.clone();
-                let pane_session = pane.session.clone();
-                let window_index = pane.window_index;
+                let clicked = pane.clone();
                 list = list.child(
                     div()
                         .id(SharedString::from(pane.id.clone()))
@@ -289,9 +375,10 @@ impl Hub {
                         .cursor_pointer()
                         .text_sm()
                         .text_color(rgb(if is_target { READY } else { MUTED }))
+                        .when(is_viewed, |row| row.bg(rgb(SURFACE)))
                         .hover(|row| row.bg(rgb(SURFACE)))
                         .on_click(cx.listener(move |hub, _, window, cx| {
-                            hub.view_session(&pane_session, Some(window_index), window, cx);
+                            hub.view_pane(clicked.clone(), window, cx);
                         }))
                         .child(
                             div()
@@ -495,6 +582,20 @@ impl Render for Hub {
             .map(|view| view.terminal.clone());
         let dictation = self.dictation.read(cx);
         div()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|hub, _: &PreviousSession, window, cx| {
+                hub.step_session(false, window, cx);
+            }))
+            .on_action(cx.listener(|hub, _: &NextSession, window, cx| {
+                hub.step_session(true, window, cx);
+            }))
+            .on_action(cx.listener(|hub, _: &PreviousPane, window, cx| {
+                hub.step_pane(false, window, cx);
+            }))
+            .on_action(cx.listener(|hub, _: &NextPane, window, cx| {
+                hub.step_pane(true, window, cx);
+            }))
             .size_full()
             .flex()
             .bg(rgb(BACKGROUND))
@@ -524,7 +625,12 @@ impl Render for Hub {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(MUTED))
-                    .child("Click a session or pane to watch it here. Click the marker beside a pane to pin dictation to it."),
+                    .child(
+                        div()
+                            .max_w(px(480.))
+                            .text_center()
+                            .child("Click a session or pane to watch it here, or step through them with Ctrl+H/L and Ctrl+J/K. Click the marker beside a pane to pin dictation to it."),
+                    ),
             })
     }
 }
@@ -594,4 +700,47 @@ fn home_directory() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
+}
+
+/// The position one step forward or back from `current` in a list of `len`, wrapping at the ends.
+/// With no current position, forward starts at the first item and back at the last.
+fn cycle(len: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (Some(index), true) => (index + 1) % len,
+        (Some(index), false) => (index + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_steps_forward_and_back() {
+        assert_eq!(cycle(3, Some(0), true), Some(1));
+        assert_eq!(cycle(3, Some(1), false), Some(0));
+    }
+
+    #[test]
+    fn cycle_wraps_at_both_ends() {
+        assert_eq!(cycle(3, Some(2), true), Some(0));
+        assert_eq!(cycle(3, Some(0), false), Some(2));
+    }
+
+    #[test]
+    fn cycle_without_a_position_starts_at_the_matching_end() {
+        assert_eq!(cycle(3, None, true), Some(0));
+        assert_eq!(cycle(3, None, false), Some(2));
+    }
+
+    #[test]
+    fn cycle_over_nothing_goes_nowhere() {
+        assert_eq!(cycle(0, None, true), None);
+        assert_eq!(cycle(0, Some(0), false), None);
+    }
 }

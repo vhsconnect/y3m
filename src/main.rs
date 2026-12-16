@@ -89,6 +89,7 @@ fn start(show_window: bool) -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
+            hub::bind_keys(cx);
             let dictation = cx.new(|cx| Dictation::new(services, &config, cx));
             if let Some(problem) = config_problem {
                 dictation.update(cx, |dictation, cx| dictation.report_problem(problem, cx));
@@ -120,7 +121,7 @@ fn route(
             show_window(dictation, window, cx);
             if let Some(open) = window {
                 let _ = open.update(cx, |hub, window, cx| {
-                    hub.view_session(&session, None, window, cx);
+                    hub.view_session(&session, window, cx);
                 });
             }
         }
